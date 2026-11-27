@@ -6,6 +6,7 @@ on:
       - 'windows/**'
       - 'core/**'
       - 'Cargo.*'
+      - '.cargo/config.toml'
       - 'LICENSE'
       - '.github/workflows/windows.yml'
   workflow_dispatch:

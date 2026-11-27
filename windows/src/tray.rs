@@ -3,6 +3,7 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::PtInRect;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -98,7 +99,23 @@ unsafe fn add_icon(hwnd: HWND, tray: *mut Tray) -> bool {
     true
 }
 
-unsafe fn popup(hwnd: HWND, point: POINT, hotkey: bool) {
+unsafe fn popup(hwnd: HWND, hotkey: bool) {
+    // WM_CONTEXTMENU does not guarantee packed anchor coordinates in a tray callback.
+    let mut point: POINT = zeroed();
+    GetCursorPos(&mut point);
+    let id = NOTIFYICONIDENTIFIER {
+        cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..zeroed()
+    };
+    let mut rect: RECT = zeroed();
+    if Shell_NotifyIconGetRect(&id, &mut rect) >= 0 && PtInRect(&rect, point) == 0 {
+        point = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+    }
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -156,14 +173,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if matches!(event, NIN_SELECT | KEY_SELECT) || (!modern && event == WM_LBUTTONUP) {
                 PostMessageW(hwnd, CAPTURE, 0, 0);
             } else if (modern && event == WM_CONTEXTMENU) || (!modern && event == WM_RBUTTONUP) {
-                let mut point = POINT {
-                    x: wp as i16 as i32,
-                    y: (wp >> 16) as i16 as i32,
-                };
-                if !modern || (point.x == -1 && point.y == -1) {
-                    GetCursorPos(&mut point);
-                }
-                popup(hwnd, point, (*tray).hotkey);
+                popup(hwnd, (*tray).hotkey);
             }
             0
         }

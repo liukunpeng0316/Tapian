@@ -67,20 +67,29 @@ try {
     $app = Start-Process "$temp/Tapian.exe" -PassThru
     $tray = Wait-For { Find-AppWindow 'Tapian.Tray' } 'tray host'
     $overlay = Open-Capture
+    # Change the source after capture. The clipboard should still contain the frozen blue pixels.
+    $reference.BackColor = [Drawing.Color]::LimeGreen
+    $reference.Refresh()
     Select-Region $overlay
+    # Move the selection six pixels right/four down, then grow its right edge by ten pixels.
+    Send-WindowMessage $overlay 0x201 1 ((102 -shl 16) -bor 110)
+    Send-WindowMessage $overlay 0x202 0 ((106 -shl 16) -bor 116)
+    Send-WindowMessage $overlay 0x201 1 ((114 -shl 16) -bor 169)
+    Send-WindowMessage $overlay 0x202 0 ((114 -shl 16) -bor 179)
     $previous = [DesktopProbe]::GetClipboardSequenceNumber()
     Send-WindowMessage $overlay 0x100 13 0 # Enter
     $null = Wait-For { [DesktopProbe]::GetClipboardSequenceNumber() -ne $previous -and [Windows.Forms.Clipboard]::ContainsImage() } 'clipboard image'
     $image = [Windows.Forms.Clipboard]::GetImage()
     try {
-        if ($image.Width -ne 80 -or $image.Height -ne 60) { throw "Unexpected crop $($image.Width)x$($image.Height)" }
+        if ($image.Width -ne 90 -or $image.Height -ne 60) { throw "Unexpected crop $($image.Width)x$($image.Height)" }
         $pixel = $image.GetPixel(20, 20)
         if ([math]::Abs($pixel.R - 32) -gt 3 -or [math]::Abs($pixel.G - 144) -gt 3 -or [math]::Abs($pixel.B - 224) -gt 3) {
             throw "Cropped image did not contain the test window: $pixel"
         }
     } finally { $image.Dispose() }
     Write-Host 'PASS: captured a known screen region and verified its dimensions and pixels on the Windows clipboard.'
-    $overlay = Open-Capture
+    Send-WindowMessage $tray 0x312 1 0x00530003 # WM_HOTKEY, Ctrl+Alt+S
+    $overlay = Wait-For { Find-AppWindow 'TapianCaptureOverlay' } 'hotkey capture overlay'
     Select-Region $overlay
     Send-WindowMessage $overlay 0x100 80 0 # P
     $pin = Wait-For { Find-AppWindow 'Tapian.Pin' } 'pinned window'

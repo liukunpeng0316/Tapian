@@ -22,6 +22,7 @@ fn main() {
                 MB_ICONERROR | MB_OK,
             );
         }
+        std::process::exit(1);
     }
 }
 
