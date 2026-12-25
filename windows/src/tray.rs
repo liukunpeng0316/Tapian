@@ -7,14 +7,14 @@ use crate::{
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::mpsc::{self, Receiver, TryRecvError};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::PtInRect;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey;
 use windows_sys::Win32::UI::Shell::*;
@@ -22,6 +22,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TRAY_EVENT: u32 = WM_APP + 1;
 const CAPTURE: u32 = WM_APP + 2;
+const ACCEPT_HANDOFF: u32 = WM_APP + 3;
+const READY: u32 = WM_APP + 4;
 const DELAY_TIMER: usize = 2;
 const UPDATE_TIMER: usize = 3;
 const CMD_DELAY: i32 = 3;
@@ -29,6 +31,7 @@ const CMD_PASTE: i32 = 4;
 const CMD_SHORTCUT: i32 = 5;
 const CMD_MEMORY: i32 = 6;
 const CMD_UPDATE: i32 = 7;
+const CMD_AUTO: i32 = 8;
 const ICON_RETRY_TIMER: usize = 1;
 const ICON_RETRIES: u8 = 3;
 const CMD_CAPTURE: i32 = 1;
@@ -39,7 +42,10 @@ const KEY_SELECT: u32 = NIN_SELECT | 1;
 struct Tray {
     icon: HICON,
     shortcut: Binding,
-    check: Option<Receiver<Result<update::Update, String>>>,
+    updates: update::Updates,
+    handoff: Option<update::Handoff>,
+    delayed: bool,
+    ending: bool,
     version4: bool,
     taskbar_created: u32,
     icon_retries: u8,
@@ -55,24 +61,6 @@ impl Drop for Tray {
 
 fn error(action: &str) -> String {
     format!("{action}：{}", io::Error::last_os_error())
-}
-
-// A monochrome viewfinder with a white line and a dark outline works on both taskbar themes.
-unsafe fn viewfinder(instance: HINSTANCE) -> HICON {
-    let rows: [u16; 16] = [
-        0, 0, 0x3c3c, 0x2004, 0x2004, 0x2004, 0, 0x0180, 0x0180, 0, 0x2004, 0x2004, 0x2004, 0x3c3c,
-        0, 0,
-    ];
-    let mut and_mask = [0; 32];
-    let mut xor_mask = [0; 32];
-    for (y, line) in rows.iter().copied().enumerate() {
-        let above = if y == 0 { 0 } else { rows[y - 1] };
-        let below = rows.get(y + 1).copied().unwrap_or(0);
-        let opaque = line | (line << 1) | (line >> 1) | above | below;
-        and_mask[y * 2..y * 2 + 2].copy_from_slice(&(!opaque).to_be_bytes());
-        xor_mask[y * 2..y * 2 + 2].copy_from_slice(&line.to_be_bytes());
-    }
-    CreateIcon(instance, 16, 16, 1, 1, and_mask.as_ptr(), xor_mask.as_ptr())
 }
 
 unsafe fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -159,10 +147,29 @@ unsafe fn popup(hwnd: HWND, ptr: *mut Tray) {
         w!("设置截图快捷键…"),
     );
     AppendMenuW(menu, MF_STRING, CMD_MEMORY as usize, w!("内存占用记录…"));
-    if (*ptr).check.is_some() {
-        AppendMenuW(menu, MF_GRAYED, CMD_UPDATE as usize, w!("正在检查更新…"));
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let updates = &(*ptr).updates;
+    let checked = if updates.enabled() {
+        MF_CHECKED
     } else {
-        AppendMenuW(menu, MF_STRING, CMD_UPDATE as usize, w!("检查更新…"));
+        MF_UNCHECKED
+    };
+    AppendMenuW(
+        menu,
+        MF_STRING | checked,
+        CMD_AUTO as usize,
+        w!("自动更新（空闲时重启）"),
+    );
+    let flags = if updates.active() {
+        MF_GRAYED
+    } else {
+        MF_STRING
+    };
+    let label = format!("检查更新…（当前 {}）", update::LOCAL);
+    AppendMenuW(menu, flags, CMD_UPDATE as usize, wide(&label).as_ptr());
+    if !updates.status.is_empty() {
+        let status = updates.status.replace('&', "&&");
+        AppendMenuW(menu, MF_GRAYED, 0, wide(&status).as_ptr());
     }
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, CMD_QUIT as usize, w!("退出拓片便携版"));
@@ -194,29 +201,111 @@ unsafe fn run_command(hwnd: HWND, ptr: *mut Tray, cmd: i32) -> Result<(), String
         CMD_CAPTURE => {
             PostMessageW(hwnd, CAPTURE, 0, 0);
         }
-        CMD_DELAY if SetTimer(hwnd, DELAY_TIMER, 3000, None) == 0 => {
-            return Err("无法设置延时截图。".into());
+        CMD_DELAY => {
+            if SetTimer(hwnd, DELAY_TIMER, 3000, None) == 0 {
+                return Err("无法设置延时截图。".into());
+            }
+            (*ptr).delayed = true;
         }
         CMD_PASTE => crate::pin::paste(hwnd)?,
         CMD_SHORTCUT | CMD_MEMORY => panel::open(hwnd, cmd == CMD_MEMORY, key_label(ptr))?,
-        CMD_UPDATE if (*ptr).check.is_none() => {
-            let (tx, rx) = mpsc::channel();
-            std::thread::Builder::new()
-                .spawn(move || {
-                    let _ = tx.send(update::check());
-                })
-                .map_err(|e| e.to_string())?;
-            if SetTimer(hwnd, UPDATE_TIMER, 150, None) == 0 {
+        CMD_UPDATE => {
+            if SetTimer(hwnd, UPDATE_TIMER, 500, None) == 0 {
                 return Err("无法启动更新检查。".into());
             }
-            (*ptr).check = Some(rx);
+            (*ptr).updates.check(true)?;
         }
+        CMD_AUTO => (*ptr).updates.toggle()?,
         _ => {}
     }
     Ok(())
 }
+unsafe fn abort_handoff(hwnd: HWND, tray: *mut Tray) {
+    if let Some(handoff) = (*tray).handoff.take() {
+        let restore_key = handoff.accepted && (*tray).shortcut.id != 0;
+        (*tray).updates.failed(handoff.rollback());
+        if restore_key && !(*tray).shortcut.key.register(hwnd, (*tray).shortcut.id) {
+            (*tray).shortcut.id = 0;
+            add_icon(hwnd, tray);
+        }
+    }
+}
+
+// Called only by our outer message loop, never from TrackPopupMenu, a
+// file dialog, a MessageBox, or another nested Windows message pump.
+unsafe fn update_tick(hwnd: HWND, tray: *mut Tray) {
+    if (*tray).ending {
+        return;
+    }
+    if let Some(handoff) = &mut (*tray).handoff {
+        if handoff.failed() {
+            abort_handoff(hwnd, tray);
+        }
+        return;
+    }
+    let busy =
+        (*tray).delayed || crate::overlay::active() || crate::pin::active() || panel::active();
+    (*tray).handoff = (*tray).updates.tick(busy, hwnd as usize);
+    let interval = if (*tray).handoff.is_some() {
+        150
+    } else if (*tray).updates.active() {
+        500
+    } else {
+        15000
+    };
+    SetTimer(hwnd, UPDATE_TIMER, interval, None);
+    if !busy {
+        if let Some(text) = (*tray).updates.feedback() {
+            MessageBoxW(
+                hwnd,
+                wide(&text).as_ptr(),
+                w!("拓片 · 检查更新"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tray = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Tray;
+    if !tray.is_null() && (*tray).handoff.is_some() {
+        if matches!(msg, ACCEPT_HANDOFF | READY) {
+            let handoff = (*tray).handoff.as_mut().unwrap();
+            if wp != handoff.pid() as usize {
+                return 0;
+            }
+            if msg == ACCEPT_HANDOFF && !handoff.accepted {
+                let id = (*tray).shortcut.id;
+                if id != 0 && UnregisterHotKey(hwnd, id) == 0 {
+                    return 0;
+                }
+                handoff.accepted = true;
+                return if id == 0 { 1 } else { 2 };
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(lp as HWND, &mut pid);
+            if msg == READY && handoff.accepted && pid == handoff.pid() {
+                // Both processes hold the same single-instance mutex until this point.
+                (*tray).handoff = None;
+                (*tray).shortcut.id = 0;
+                DestroyWindow(hwnd);
+                return 1;
+            }
+            return 0;
+        }
+        // A new user action wins the race against an unconfirmed restart.
+        if matches!(
+            msg,
+            WM_COMMAND | WM_CLOSE | WM_QUERYENDSESSION | WM_ENDSESSION | WM_HOTKEY | CAPTURE
+        ) || msg == TRAY_EVENT
+            && matches!(
+                lp as u32 & 0xffff,
+                NIN_SELECT | KEY_SELECT | WM_LBUTTONUP | WM_RBUTTONUP | WM_CONTEXTMENU
+            )
+        {
+            abort_handoff(hwnd, tray);
+        }
+    }
     if !tray.is_null() && msg != 0 && msg == (*tray).taskbar_created {
         // Explorer discarded all notification icons when it restarted.
         (*tray).icon_retries = ICON_RETRIES;
@@ -249,23 +338,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        WM_TIMER if wp == DELAY_TIMER => {
+        WM_TIMER if wp == DELAY_TIMER && !tray.is_null() => {
             KillTimer(hwnd, DELAY_TIMER);
+            (*tray).delayed = false;
             PostMessageW(hwnd, CAPTURE, 0, 0);
             0
         }
-        WM_TIMER if wp == UPDATE_TIMER && !tray.is_null() => {
-            if let Some(rx) = &(*tray).check {
-                let result = match rx.try_recv() {
-                    Ok(value) => value,
-                    Err(TryRecvError::Empty) => return 0,
-                    Err(TryRecvError::Disconnected) => Err("检查已中止，请稍后再试。".into()),
-                };
-                (*tray).check = None;
-                KillTimer(hwnd, UPDATE_TIMER);
-                update::show(hwnd, result);
-            }
-            0
+        WM_QUERYENDSESSION | WM_ENDSESSION if !tray.is_null() => {
+            (*tray).ending = msg == WM_QUERYENDSESSION || wp != 0;
+            DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_HOTKEY if !tray.is_null() && wp != 0 && wp == (*tray).shortcut.id as usize => {
             PostMessageW(hwnd, CAPTURE, 0, 0);
@@ -285,6 +366,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             if !tray.is_null() {
+                abort_handoff(hwnd, tray);
+                KillTimer(hwnd, UPDATE_TIMER);
                 if (*tray).shortcut.id != 0 {
                     UnregisterHotKey(hwnd, (*tray).shortcut.id);
                 }
@@ -297,26 +380,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-unsafe fn primary() -> Result<(), String> {
+unsafe fn primary(parent: HWND) -> Result<(), String> {
     let instance = GetModuleHandleW(null());
     if instance.is_null() {
         return Err(error("无法获取应用模块"));
     }
-    crate::overlay::register(instance)?;
-    crate::pin::register(instance)?;
-    panel::register(instance)?;
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(wndproc),
-        hInstance: instance,
-        lpszClassName: w!("Tapian.Portable.Tray"),
-        ..zeroed()
-    };
-    if RegisterClassW(&class) == 0 {
-        return Err(error("无法注册托盘窗口"));
-    }
-    let icon = viewfinder(instance);
-    if icon.is_null() {
-        return Err(error("无法创建托盘图标"));
+    // Group 101 is also the first icon extracted by Explorer for the EXE and shortcuts.
+    let resource = 101 as *const u16;
+    let large = LoadIconW(instance, resource);
+    let side = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+    // LoadIconW is shared. The small icon is owned by Tray and used for the full event loop.
+    let icon = LoadImageW(instance, resource, IMAGE_ICON, side, side, LR_DEFAULTCOLOR);
+    if large.is_null() || icon.is_null() {
+        return Err(error("无法加载拓片图标"));
     }
     let mut tray = Tray {
         icon,
@@ -324,11 +400,32 @@ unsafe fn primary() -> Result<(), String> {
             key: Key::load(),
             id: 0,
         },
-        check: None,
+        updates: update::Updates::new(),
+        handoff: None,
+        delayed: false,
+        ending: false,
         version4: false,
         taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         icon_retries: ICON_RETRIES,
     };
+    let base = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        hInstance: instance,
+        hIcon: large,
+        hIconSm: icon,
+        ..zeroed()
+    };
+    crate::overlay::register(base)?;
+    crate::pin::register(base)?;
+    panel::register(base)?;
+    let class = WNDCLASSEXW {
+        lpfnWndProc: Some(wndproc),
+        lpszClassName: w!("Tapian.Portable.Tray"),
+        ..base
+    };
+    if RegisterClassExW(&class) == 0 {
+        return Err(error("无法注册托盘窗口"));
+    }
     // A hidden top-level window, unlike HWND_MESSAGE, receives Explorer's TaskbarCreated broadcast.
     let hwnd = CreateWindowExW(
         WS_EX_TOOLWINDOW,
@@ -355,18 +452,50 @@ unsafe fn primary() -> Result<(), String> {
         DestroyWindow(hwnd);
         return Err(reason);
     }
+    let transfer = if parent.is_null() {
+        0
+    } else {
+        SendMessageW(parent, ACCEPT_HANDOFF, std::process::id() as usize, 0)
+    };
+    if !parent.is_null() && transfer == 0 {
+        DestroyWindow(hwnd);
+        return Ok(());
+    }
     if (*state).shortcut.key.register(hwnd, 1) {
         (*state).shortcut.id = 1;
     }
-    if !add_icon(hwnd, state) && (*state).shortcut.id == 0 && crate::fixture().is_none() {
+    if !add_icon(hwnd, state)
+        && (!parent.is_null() || (*state).shortcut.id == 0)
+        && crate::fixture().is_none()
+    {
         DestroyWindow(hwnd);
         return Err("通知图标和全局快捷键均不可用。请在 Windows 桌面启动后重试。".into());
+    }
+    let timer = SetTimer(hwnd, UPDATE_TIMER, 15000, None);
+    if timer == 0 {
+        (*state).updates.status = "更新定时器不可用。".into();
+    }
+    if !parent.is_null() {
+        if timer == 0
+            || transfer == 2 && (*state).shortcut.id == 0
+            || SendMessageW(parent, READY, std::process::id() as usize, hwnd as isize) == 0
+        {
+            DestroyWindow(hwnd);
+            return Ok(());
+        }
+        (*state).updates.status = "已更新并重启。".into();
     }
     let mut message: MSG = zeroed();
     let result = loop {
         match GetMessageW(&mut message, null_mut(), 0, 0) {
             0 => break Ok(()),
             -1 => break Err(error("读取窗口消息失败")),
+            _ if message.hwnd == hwnd
+                && message.message == WM_TIMER
+                && message.wParam == UPDATE_TIMER =>
+            {
+                update_tick(hwnd, state);
+            }
             _ => {
                 TranslateMessage(&message);
                 DispatchMessageW(&message);
@@ -382,23 +511,43 @@ unsafe fn primary() -> Result<(), String> {
 pub fn run() -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let name = if crate::fixture().is_some() {
-            w!("Local\\Tapian.Portable.Synthetic")
+        let name = if let Some(image) = crate::fixture() {
+            // Isolated tests in separate worktrees must not activate one another.
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            image.hash(&mut hash);
+            wide(&format!(
+                "Local\\Tapian.Portable.Synthetic.{}",
+                hash.finish()
+            ))
         } else {
-            w!("Local\\Tapian.Portable.ScreenCapture")
+            wide("Local\\Tapian.Portable.ScreenCapture")
         };
-        let lock = CreateMutexW(null(), 0, name);
+        let lock = CreateMutexW(null(), 0, name.as_ptr());
         if lock.is_null() {
             return Err(error("无法创建应用实例"));
         }
-        let result = if GetLastError() == ERROR_ALREADY_EXISTS {
+        let exists = GetLastError() == ERROR_ALREADY_EXISTS;
+        let parent = std::env::var("TAPIAN_HANDOFF")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let result = if let Some(parent) = parent {
+            // A cancelled handoff must never resurrect an instance after Quit.
+            if exists
+                && parent != 0
+                && FindWindowW(w!("Tapian.Portable.Tray"), null()) == parent as HWND
+            {
+                let _ = primary(parent as HWND);
+            }
+            Ok(())
+        } else if exists {
             let hwnd = FindWindowW(w!("Tapian.Portable.Tray"), null());
             if !hwnd.is_null() {
                 PostMessageW(hwnd, CAPTURE, 0, 0);
             }
             Ok(())
         } else {
-            primary()
+            primary(null_mut())
         };
         CloseHandle(lock);
         result

@@ -1,273 +1,294 @@
-//! Explicit, read-only release lookup. No image or OCR data enters this module.
-use crate::render::wide;
+//! Scheduling and tray state live on the UI thread. Network, hash, ZIP,
+//! and staging work run only in a short-lived background thread.
+mod feed;
+mod install;
+mod package;
+
+pub(crate) use install::Handoff;
+use install::Prepared;
 use std::{
-    ffi::c_void,
-    ptr::{null, null_mut},
-};
-use windows_sys::core::w;
-use windows_sys::Win32::{
-    Foundation::HWND,
-    Networking::WinHttp::*,
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::*},
-};
-
-const LOCAL: &str = env!("CARGO_PKG_VERSION");
-const ROOT: &str = "https://github.com/liukunpeng0316/Tapian/releases/download";
-
-#[derive(PartialEq, Debug)]
-pub enum Update {
-    NonePublished,
-    Current,
-    New {
-        version: String,
-        notes: String,
-        url: String,
+    fs::File,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
     },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+pub const LOCAL: &str = env!("CARGO_PKG_VERSION");
+const DAY: u64 = 24 * 3600;
+const QUIET: Duration = Duration::from_secs(5);
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-fn version(value: &str) -> Option<[u32; 3]> {
-    let mut parts = value.split('.');
-    let mut numbers = [0; 3];
-    for n in &mut numbers {
-        let part = parts.next()?;
-        if !part.bytes().all(|b| b.is_ascii_digit()) || part.len() > 1 && part.starts_with('0') {
-            return None;
-        }
-        *n = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(numbers)
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Settings {
+    enabled: bool,
+    last: u64,
 }
-fn read(status: u32, data: &[u8], local: &str) -> Result<Update, String> {
-    if status == 404 {
-        return Ok(Update::NonePublished);
-    }
-    if status != 200 {
-        return Err(format!("GitHub 返回 HTTP {status}，请稍后再试。"));
-    }
-    let list: Vec<serde_json::Value> =
-        serde_json::from_slice(data).map_err(|_| "无法读取 GitHub 发布信息。")?;
-    let installed = version(local.split('-').next().unwrap_or("")).ok_or("当前版本号无效。")?;
-    let entries = list.iter().filter_map(|r| {
-        if r["draft"] != false || r["prerelease"] != false {
-            return None;
+impl Settings {
+    fn load(path: &Path) -> io::Result<Self> {
+        let mut text = String::new();
+        match File::open(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    enabled: true,
+                    last: 0,
+                })
+            }
+            file => {
+                file?.take(80).read_to_string(&mut text)?;
+            }
         }
-        let tag = r["tag_name"].as_str()?;
-        let v = tag.strip_prefix('v')?;
-        let numbers = version(v)?;
-        let name = format!("Tapian-{v}-Windows-x64.zip");
-        let url = format!("{ROOT}/{tag}/{name}");
-        if !r["assets"].as_array()?.iter().any(|a| {
-            a["name"] == name
-                && a["browser_download_url"] == url
-                && a["state"] == "uploaded"
-                && a["size"].as_u64().is_some_and(|s| s > 0)
-        }) {
-            return None;
-        }
-        let notes = r["body"]
-            .as_str()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(600)
-            .collect::<String>();
-        Some((numbers, v, notes, url))
-    });
-    let Some((numbers, v, notes, url)) = entries.max_by_key(|e| e.0) else {
-        return Ok(Update::NonePublished);
-    };
-    if numbers < installed || numbers == installed && !local.contains('-') {
-        return Ok(Update::Current);
+        let invalid = || io::Error::other("更新设置无法读取");
+        let (flag, last) = text.trim_end().split_once(' ').ok_or_else(invalid)?;
+        Ok(Self {
+            enabled: flag.parse().map_err(|_| invalid())?,
+            last: last.parse().map_err(|_| invalid())?,
+        })
     }
-    Ok(Update::New {
-        version: v.into(),
-        notes,
-        url,
-    })
+    fn save(&self, path: &Path) -> io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        writeln!(file, "{} {}", self.enabled, self.last)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+    fn due(&self, time: u64) -> bool {
+        self.enabled && (self.last > time || time.saturating_sub(self.last) >= DAY)
+    }
 }
-struct Handle(*mut c_void);
-impl Drop for Handle {
+
+enum ResultState {
+    Current,
+    Available(String),
+    Ready(Prepared),
+}
+
+struct Job {
+    rx: Receiver<Result<ResultState, String>>,
+    cancel: Arc<AtomicBool>,
+    manual: bool,
+}
+impl Drop for Job {
     fn drop(&mut self) {
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
-    }
-}
-fn net_error() -> String {
-    format!(
-        "无法连接 GitHub，请检查网络后再试。\n{}",
-        std::io::Error::last_os_error()
-    )
-}
-fn checked(h: *mut c_void) -> Result<Handle, String> {
-    if h.is_null() {
-        Err(net_error())
-    } else {
-        Ok(Handle(h))
-    }
-}
-pub fn check() -> Result<Update, String> {
-    unsafe {
-        let session = checked(WinHttpOpen(
-            w!("Tapian Windows"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, 12000, 12000, 12000, 12000);
-        let host = checked(WinHttpConnect(session.0, w!("api.github.com"), 443, 0))?;
-        let req = checked(WinHttpOpenRequest(
-            host.0,
-            w!("GET"),
-            w!("/repos/liukunpeng0316/Tapian/releases?per_page=100"),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        if WinHttpSetOption(
-            req.0,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&policy as *const u32).cast(),
-            4,
-        ) == 0
-            || WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
-            || WinHttpReceiveResponse(req.0, null_mut()) == 0
-        {
-            return Err(net_error());
-        }
-        let mut status = 0u32;
-        if WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut status as *mut u32).cast(),
-            &mut 4,
-            null_mut(),
-        ) == 0
-        {
-            return Err(net_error());
-        }
-        let mut data = Vec::new();
-        let mut buf = [0u8; 16384];
-        loop {
-            let mut count = 0;
-            if WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut count) == 0 {
-                return Err(net_error());
-            }
-            if count == 0 {
-                break;
-            }
-            if data.len() + count as usize > 4 * 1024 * 1024 {
-                return Err("发布信息过大，请稍后再试。".into());
-            }
-            data.extend_from_slice(&buf[..count as usize]);
-        }
-        read(status, &data, LOCAL)
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
-pub unsafe fn show(hwnd: HWND, result: Result<Update, String>) {
-    let info = match result {
-        Err(e) => format!("检查更新失败\n{e}"),
-        Ok(Update::NonePublished) => {
-            format!("暂未找到适用的 Windows x64 正式包。\n当前版本 {LOCAL}")
+pub struct Updates {
+    path: Option<PathBuf>,
+    image: Option<File>,
+    settings: Settings,
+    start: Instant,
+    job: Option<Job>,
+    ready: Option<Prepared>,
+    idle: Option<Instant>,
+    pub status: String,
+    feedback: bool,
+}
+impl Updates {
+    pub fn new() -> Self {
+        let path = std::env::current_exe()
+            .ok()
+            .map(|p| p.with_file_name("Tapian.update"));
+        let settings = path.as_ref().and_then(|p| Settings::load(p).ok());
+        let delay = 60 + (now() ^ u64::from(std::process::id())) % 181;
+        Self {
+            path,
+            image: install::running_image(),
+            settings: settings.unwrap_or(Settings {
+                enabled: false,
+                last: 0,
+            }),
+            start: Instant::now() + Duration::from_secs(delay),
+            job: None,
+            ready: None,
+            idle: None,
+            feedback: false,
+            status: if settings.is_none() {
+                "无法读取更新设置，已暂停自动更新。".into()
+            } else {
+                String::new()
+            },
         }
-        Ok(Update::Current) => format!("当前无需更新。\n当前版本 {LOCAL}"),
-        Ok(Update::New {
-            version,
-            notes,
-            url,
-        }) => {
-            let message=format!("发现 Windows x64 正式版 {version}，当前版本 {LOCAL}。\n\n{notes}\n\n现在通过浏览器从 GitHub 下载 ZIP？\n拓片不会自动安装或替换程序。");
-            if MessageBoxW(
-                hwnd,
-                wide(&message).as_ptr(),
-                w!("拓片 · 检查更新"),
-                MB_YESNO | MB_DEFBUTTON2 | MB_ICONINFORMATION,
-            ) == IDYES
-                && ShellExecuteW(
-                    hwnd,
-                    w!("open"),
-                    wide(&url).as_ptr(),
-                    null(),
-                    null(),
-                    SW_SHOWNORMAL,
-                ) as isize
-                    <= 32
-            {
-                MessageBoxW(
-                    hwnd,
-                    wide(&url).as_ptr(),
-                    w!("无法打开浏览器"),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
+    }
+    pub fn enabled(&self) -> bool {
+        self.settings.enabled
+    }
+    pub fn active(&self) -> bool {
+        self.job.is_some() || self.ready.is_some()
+    }
+    pub fn toggle(&mut self) -> Result<(), String> {
+        let next = Settings {
+            enabled: !self.enabled(),
+            ..self.settings
+        };
+        next.save(self.path.as_deref().ok_or("无法定位程序目录。")?)
+            .map_err(|_| "无法保存更新设置，请将拓片解压到可写目录。")?;
+        self.settings = next;
+        self.job = None;
+        self.ready = None;
+        self.feedback = false;
+        self.status.clear();
+        Ok(())
+    }
+    pub fn check(&mut self, manual: bool) -> Result<(), String> {
+        if self.active() {
+            return Ok(());
+        }
+        self.settings.last = now();
+        let persisted = self
+            .path
+            .as_deref()
+            .is_some_and(|path| self.settings.save(path).is_ok());
+        if !persisted && !manual {
+            return Err("目录不可写，已跳过自动更新。".into());
+        }
+        let install = self.enabled() && persisted;
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = cancel.clone();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let result = feed::lookup().and_then(|candidate| {
+                    let Some(asset) = candidate else {
+                        return Ok(ResultState::Current);
+                    };
+                    if !install || cancelled.load(Ordering::Acquire) {
+                        return Ok(ResultState::Available(asset.version));
+                    }
+                    let package = feed::download(&asset)?;
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err("已取消。".into());
+                    }
+                    Prepared::new(package).map(ResultState::Ready)
+                });
+                let _ = tx.send(result);
+            })
+            .map_err(|e| e.to_string())?;
+        self.job = Some(Job { rx, cancel, manual });
+        self.status = "正在检查并验证更新…".into();
+        Ok(())
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.job else {
             return;
+        };
+        let result = match job.rx.try_recv() {
+            Ok(value) => value,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("检查中断，请稍后再试。".into()),
+        };
+        self.feedback = job.manual;
+        self.job = None;
+        self.status = match result {
+            Ok(ResultState::Current) => "暂无适用的 Windows x64 新版。".into(),
+            Ok(ResultState::Available(version)) => {
+                format!("发现 {version}。请确认目录可写，开启自动更新后再检查即可安装。")
+            }
+            Ok(ResultState::Ready(plan)) => {
+                let message = format!(
+                    "{} 已验证，关闭选区、贴图和工具窗口后将自动重启。",
+                    plan.version()
+                );
+                self.ready = Some(plan);
+                self.idle = None;
+                message
+            }
+            Err(reason) => reason,
+        };
+    }
+    pub fn feedback(&mut self) -> Option<String> {
+        std::mem::take(&mut self.feedback).then(|| format!("当前版本 {LOCAL}\n{}", self.status))
+    }
+    pub fn failed(&mut self, reason: String) {
+        self.image = install::running_image();
+        self.status = reason;
+    }
+    pub fn tick(&mut self, busy: bool, parent: usize) -> Option<Handoff> {
+        if !self.active() && Instant::now() >= self.start && self.settings.due(now()) {
+            if let Err(reason) = self.check(false) {
+                self.status = reason;
+            }
         }
-    };
-    MessageBoxW(
-        hwnd,
-        wide(&info).as_ptr(),
-        w!("拓片 · 检查更新"),
-        MB_OK | MB_ICONINFORMATION,
-    );
+        self.poll();
+        if busy || self.feedback || self.ready.is_none() {
+            self.idle = None;
+            return None;
+        }
+        if self.idle.get_or_insert_with(Instant::now).elapsed() < QUIET {
+            return None;
+        }
+        let plan = self.ready.take()?;
+        if self.path.as_ref().and_then(|p| Settings::load(p).ok()) != Some(self.settings) {
+            self.status = "设置已变化，已取消安装。".into();
+            return None;
+        }
+        if self.image.take().is_none() {
+            self.status = "无法锁定当前程序，已保留原版。".into();
+            return None;
+        }
+        match plan.launch(parent) {
+            Ok(handoff) => Some(handoff),
+            Err(reason) => {
+                self.failed(reason);
+                None
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-    fn release(v: &str) -> serde_json::Value {
-        let name = format!("Tapian-{v}-Windows-x64.zip");
-        json!({"tag_name":format!("v{v}"),"draft":false,"prerelease":false,"body":" 本地测试 ",
-            "assets":[{"name":name,"browser_download_url":format!("{ROOT}/v{v}/{name}"),"state":"uploaded","size":123}]})
-    }
-    fn parse(r: serde_json::Value, local: &str) -> Update {
-        read(200, r.to_string().as_bytes(), local).unwrap()
+    #[test]
+    fn persisted_daily_gate_and_opt_out() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Tapian.update");
+        let initial = Settings::load(&path).unwrap();
+        assert!(initial.enabled && initial.due(DAY));
+        let mut value = Settings {
+            enabled: true,
+            last: 1_800_000_000,
+        };
+        value.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert!(!loaded.due(value.last + DAY - 1));
+        assert!(loaded.due(value.last + DAY));
+        value.enabled = false;
+        value.save(&path).unwrap();
+        assert!(!Settings::load(&path).unwrap().due(value.last + 2 * DAY));
+        std::fs::write(&path, b"invalid").unwrap();
+        assert!(Settings::load(&path).is_err());
     }
     #[test]
-    fn stable_version_order_and_preview() {
-        let data = json!([release("1.2.0"), release("0.10.0"), release("1.10.0")]);
-        assert!(
-            matches!(parse(data.clone(),"1.2.0"),Update::New{version,notes,..} if version=="1.10.0" && notes=="本地测试")
-        );
-        assert!(matches!(
-            parse(data.clone(), "1.10.0-preview.2"),
-            Update::New { .. }
-        ));
-        assert_eq!(parse(data, "1.10.0"), Update::Current);
-        assert_eq!(parse(json!([release("1.20.0")]), "2.0.0"), Update::Current);
-    }
-    #[test]
-    fn rejects_wrong_platform_source_draft_and_invalid_data() {
-        let mut mac = release("4.0.0");
-        mac["assets"][0]["name"] = json!("Tapian-4.0.0-macOS-arm64.zip");
-        let mut fake = release("5.0.0");
-        fake["assets"][0]["browser_download_url"] = json!("https://example.org/file.zip");
-        let mut draft = release("4.0.0");
-        draft["draft"] = json!(true);
-        let mut pre = release("6.0.0");
-        pre["prerelease"] = json!(true);
-        assert_eq!(
-            parse(
-                json!([
-                    mac,
-                    fake,
-                    draft,
-                    pre,
-                    release("3.0.09"),
-                    release("3.4.5-rc"),
-                    release("2.4")
-                ]),
-                "1.0.0"
-            ),
-            Update::NonePublished
-        );
-        assert_eq!(read(404, b"", LOCAL), Ok(Update::NonePublished));
-        assert!(read(200, b"{", LOCAL).is_err());
-        assert!(read(403, b"", LOCAL).is_err());
+    fn automatic_errors_are_silent_and_manual_errors_are_reported_once() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut updates = Updates::new();
+        updates.path = Some(folder.path().join("Tapian.update"));
+        updates.settings.enabled = true;
+        for manual in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            updates.job = Some(Job {
+                rx,
+                manual,
+                cancel: Arc::default(),
+            });
+            tx.send(Err("HTTP 429".into())).unwrap();
+            assert!(updates.tick(false, 0).is_none());
+            assert_eq!(updates.feedback().is_some(), manual);
+            assert!(updates.feedback().is_none());
+            assert!(updates.status.contains("429"));
+        }
     }
 }

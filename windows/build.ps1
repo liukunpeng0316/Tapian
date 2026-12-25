@@ -16,7 +16,7 @@ try {
     # Keep dependency notices with the standalone executable, including Unicode data.
     $notices = foreach ($package in $metadata.packages | Where-Object source | Sort-Object name,version) {
         $dir = Split-Path -Parent $package.manifest_path
-        $files = @('LICENSE-MIT','LICENSE-MIT.md','LICENSE','LICENSE.md') |
+        $files = @('LICENSE-MIT','LICENSE-MIT.md','LICENSE-MIT0','LICENSE','LICENSE.md') |
             ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ }
         $license = $files | Select-Object -First 1
         if (-not $license) { throw "Missing license for $($package.name)" }
@@ -28,6 +28,8 @@ try {
     $noticeFile = Join-Path (Get-Location) 'build/THIRD-PARTY-NOTICES.txt'
     [IO.File]::WriteAllLines($noticeFile, [string[]]$notices)
     Compress-Archive -Path $exe, LICENSE, $noticeFile -DestinationPath $archive -Force
+    cargo test --locked --offline --package tapian-windows --target $target update::package::tests::published_zip -- --ignored --exact
+    if ($LASTEXITCODE -ne 0) { throw 'The updater rejected the packaged application.' }
     Get-FileHash -Algorithm SHA256 $archive
 } finally {
     Pop-Location

@@ -59,15 +59,17 @@ struct Panel {
 pub fn recording() -> bool {
     SHORTCUT.with(|s| !s.get().is_null())
 }
-pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
-    let class = WNDCLASSW {
+pub fn active() -> bool {
+    recording() || MEMORY.with(|s| !s.get().is_null())
+}
+pub unsafe fn register(base: WNDCLASSEXW) -> Result<(), String> {
+    let class = WNDCLASSEXW {
         lpfnWndProc: Some(proc),
-        hInstance: instance,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
         lpszClassName: CLASS,
-        ..zeroed()
+        ..base
     };
-    if RegisterClassW(&class) == 0 {
+    if RegisterClassExW(&class) == 0 {
         return Err("无法注册工具窗口。".into());
     }
     Ok(())

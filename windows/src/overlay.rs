@@ -25,6 +25,10 @@ const TITLE: *const u16 = w!("拓片 · 截图");
 const BLUE: COLORREF = 0x00ff913a;
 thread_local! { static ACTIVE: Cell<HWND> = const { Cell::new(null_mut()) }; }
 
+pub fn active() -> bool {
+    ACTIVE.with(|s| !s.get().is_null())
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Point {
     x: i32,
@@ -214,6 +218,8 @@ struct Overlay {
     selection: Area,
     drag: Option<Drag>,
     dpi: i32,
+    buffer: crate::render::Surface,
+    update_region: HRGN,
     black: crate::render::Surface,
     font: HFONT,
     tool: Action,
@@ -232,6 +238,9 @@ struct Overlay {
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
+            if !self.update_region.is_null() {
+                DeleteObject(self.update_region);
+            }
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
@@ -256,6 +265,8 @@ impl Overlay {
         })?;
         Ok(Self {
             owner,
+            buffer: crate::render::Surface::blank(frame.width, frame.height)?,
+            update_region: CreateRectRgn(0, 0, 0, 0),
             frame,
             selection: Area::default(),
             drag: None,
@@ -379,7 +390,40 @@ impl Overlay {
         )
     }
 
-    unsafe fn paint(&self, dc: HDC, update: RECT) {
+    unsafe fn paint(&self, target: HDC, update: RECT, clip: HRGN) {
+        let dirty = Area {
+            left: update.left,
+            top: update.top,
+            right: update.right,
+            bottom: update.bottom,
+        }
+        .intersection(self.bounds());
+        if dirty.empty() {
+            return;
+        }
+        // Never expose the unshaded frame between restoring it and drawing the
+        // marks, mask and controls. BeginPaint clips the final copy to the update region.
+        let dc = self.buffer.dc;
+        if !clip.is_null() {
+            SelectClipRgn(dc, clip);
+        }
+        IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
+        self.compose(dc, dirty);
+        SelectClipRgn(dc, null_mut());
+        BitBlt(
+            target,
+            dirty.left,
+            dirty.top,
+            dirty.width(),
+            dirty.height(),
+            dc,
+            dirty.left,
+            dirty.top,
+            SRCCOPY,
+        );
+    }
+
+    unsafe fn compose(&self, dc: HDC, dirty: Area) {
         self.frame
             .paint(dc, 0, 0, self.frame.width, self.frame.height);
         let r = self.selection;
@@ -387,22 +431,8 @@ impl Overlay {
             self.draw_bar(dc);
             return;
         }
-        self.draw_marks(
-            dc,
-            Area {
-                left: update.left,
-                top: update.top,
-                right: update.right,
-                bottom: update.bottom,
-            },
-        );
+        self.draw_marks(dc, dirty);
         {
-            let dirty = Area {
-                left: update.left,
-                top: update.top,
-                right: update.right,
-                bottom: update.bottom,
-            };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,
@@ -458,15 +488,14 @@ impl Overlay {
     }
 }
 
-pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
-    let class = WNDCLASSW {
+pub unsafe fn register(base: WNDCLASSEXW) -> Result<(), String> {
+    let class = WNDCLASSEXW {
         lpfnWndProc: Some(window_proc),
-        hInstance: instance,
         hCursor: LoadCursorW(null_mut(), IDC_CROSS),
         lpszClassName: CLASS,
-        ..zeroed()
+        ..base
     };
-    if RegisterClassW(&class) == 0 {
+    if RegisterClassExW(&class) == 0 {
         return Err(format!(
             "注册截图窗口失败：{}",
             std::io::Error::last_os_error()
@@ -964,14 +993,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_ERASEBKGND => 1,
         WM_PRINTCLIENT if wp != 0 => {
-            (*ptr).paint(wp as HDC, (*ptr).bounds().rect());
+            (*ptr).paint(wp as HDC, (*ptr).bounds().rect(), null_mut());
             0
         }
         WM_PAINT => {
+            // Save the thin invalidated strips before BeginPaint validates them.
+            // Their bounding box alone can span an entire 4K selection.
+            let mut clip = (*ptr).update_region;
+            if clip.is_null() || GetUpdateRgn(hwnd, clip, 0) != COMPLEXREGION {
+                clip = null_mut();
+            }
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
             if !dc.is_null() {
-                (*ptr).paint(dc, paint.rcPaint);
+                (*ptr).paint(dc, paint.rcPaint, clip);
             }
             EndPaint(hwnd, &paint);
             0
@@ -1050,6 +1085,73 @@ mod tests {
             Overlay::new(null_mut(), pattern, vec![rect], POINT { x: -1050, y: -280 }).unwrap()
         }
     }
+    #[test]
+    fn paint_presents_only_the_composited_bitmap() {
+        // Record the destination operations, not just the final pixels. A final
+        // screenshot alone cannot detect the original frame flashing under the mask.
+        unsafe extern "system" fn record(
+            _: HDC,
+            _: *const HANDLETABLE,
+            entry: *const ENHMETARECORD,
+            _: i32,
+            data: LPARAM,
+        ) -> BOOL {
+            let kind = (*entry).iType;
+            if !matches!(kind, EMR_HEADER | EMR_EOF) {
+                (*(data as *mut Vec<u32>)).push(kind);
+            }
+            1
+        }
+        let mut view = example();
+        view.selection = Area::new(40, 240, 300, 140);
+        unsafe {
+            let dc = CreateEnhMetaFileW(null_mut(), null(), null(), null());
+            assert!(!dc.is_null());
+            view.paint(dc, view.bounds().rect(), null_mut());
+            let file = CloseEnhMetaFile(dc);
+            let mut calls = Vec::<u32>::new();
+            let ok = EnumEnhMetaFile(
+                null_mut(),
+                file,
+                Some(record),
+                (&mut calls as *mut Vec<u32>).cast(),
+                null(),
+            );
+            DeleteEnhMetaFile(file);
+            assert_ne!(ok, 0);
+            assert_eq!(calls, [EMR_BITBLT]);
+        }
+    }
+
+    #[test]
+    fn partial_paints_restore_the_mask_and_preserve_pixels_outside_the_update() {
+        let mut view = example();
+        unsafe {
+            let output = crate::render::Surface::new(&view.frame).unwrap();
+            // Two bands with an unchanged gap inside their bounding rectangle.
+            let clip = view.update_region;
+            SetRectRgn(clip, 20, 280, 120, 340);
+            let top = CreateRectRgn(20, 240, 120, 250);
+            let kind = CombineRgn(clip, clip, top, RGN_OR);
+            DeleteObject(top);
+            assert_eq!(kind, COMPLEXREGION);
+            for dpi in [96, 120, 144, 192, 240] {
+                view.dpi = dpi;
+                view.selection = Area::new(40, 240, 300, 140);
+                view.paint(output.dc, view.bounds().rect(), null_mut());
+                let shaded = GetPixel(output.dc, 25, 310);
+                assert_ne!(shaded, view.sample(Point { x: 25, y: 310 }).unwrap());
+                assert_eq!(GetPixel(output.dc, 40, 310), BLUE);
+                view.selection.left = 90;
+                view.paint(output.dc, Area::new(20, 240, 100, 100).rect(), clip);
+                assert_eq!(GetPixel(output.dc, 40, 310), shaded);
+                assert_eq!(GetPixel(output.dc, 90, 310), BLUE);
+                assert_eq!(GetPixel(output.dc, 40, 260), BLUE);
+                assert_eq!(GetPixel(output.dc, 40, 245), shaded);
+            }
+        }
+    }
+
     #[test]
     fn clipped_window_and_pixel_nudge_at_negative_origin() {
         let mut view = example();

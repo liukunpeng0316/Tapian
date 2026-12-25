@@ -67,6 +67,12 @@ pub struct Surface {
 }
 impl Surface {
     pub unsafe fn new(frame: &Frame) -> Result<Self, String> {
+        let out = Self::blank(frame.width, frame.height)?;
+        std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), out.bits, frame.pixels.len());
+        Ok(out)
+    }
+
+    pub unsafe fn blank(width: i32, height: i32) -> Result<Self, String> {
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
             return Err("无法创建绘图设备".into());
@@ -80,8 +86,8 @@ impl Surface {
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biWidth = frame.width;
-        info.bmiHeader.biHeight = -frame.height;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
         info.bmiHeader.biBitCount = 32;
         let mut bits = null_mut();
         out.bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
@@ -93,7 +99,6 @@ impl Surface {
             return Err("无法打开标注画布".into());
         }
         out.bits = bits.cast();
-        std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), out.bits, frame.pixels.len());
         Ok(out)
     }
     pub unsafe fn commit(&self, frame: &mut Frame) -> Result<(), String> {

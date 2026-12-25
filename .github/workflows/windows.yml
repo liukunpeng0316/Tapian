@@ -26,6 +26,8 @@ jobs:
         run: cargo test --workspace --locked --target x86_64-pc-windows-msvc
       - name: Build and package
         run: ./windows/build.ps1
+      - name: Verify offline upgrade and rollback on a private desktop
+        run: ./windows/upgrade-test.ps1
       - name: Exercise the packaged app on the Windows desktop
         shell: powershell
         run: ./windows/smoke.ps1

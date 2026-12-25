@@ -1,4 +1,5 @@
 use crate::bitmap::Frame;
+use std::cell::Cell;
 use std::io;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -12,22 +13,27 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::MK_SHIFT;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+thread_local! { static OPEN: Cell<usize> = const { Cell::new(0) }; }
+
+pub fn active() -> bool {
+    OPEN.with(|s| s.get() != 0)
+}
+
 struct Pin {
     frame: Frame,
     zoom: f64,
     alpha: u8,
 }
 
-pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
-    let class = WNDCLASSW {
+pub unsafe fn register(base: WNDCLASSEXW) -> Result<(), String> {
+    let class = WNDCLASSEXW {
         style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wndproc),
-        hInstance: instance,
         hCursor: LoadCursorW(null_mut(), IDC_SIZEALL),
         lpszClassName: w!("Tapian.Pin"),
-        ..zeroed()
+        ..base
     };
-    if RegisterClassW(&class) == 0 {
+    if RegisterClassExW(&class) == 0 {
         return Err(format!("无法注册贴图窗口：{}", io::Error::last_os_error()));
     }
     Ok(())
@@ -88,6 +94,7 @@ unsafe fn open(owner: HWND, frame: Frame, zoom: f64) -> Result<(), String> {
         DestroyWindow(hwnd);
         return Err(format!("无法初始化贴图：{error}"));
     }
+    OPEN.with(|s| s.set(s.get() + 1));
     SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     Ok(())
@@ -169,6 +176,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_NCDESTROY => {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if !state.is_null() {
+                OPEN.with(|s| s.set(s.get() - 1));
                 drop(Box::from_raw(state));
             }
             DefWindowProcW(hwnd, msg, wp, lp)

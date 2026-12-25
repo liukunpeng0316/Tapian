@@ -9,7 +9,7 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-class PortableProbe {
+partial class PortableProbe {
     [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
     struct Startup {
         public int cb;
@@ -37,6 +37,8 @@ class PortableProbe {
     [DllImport("user32")] static extern int GetDpiForWindow(IntPtr h);
     [DllImport("user32")] static extern bool GetWindowRect(IntPtr h,out Box b);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,uint msg,IntPtr w,string text);
+    [DllImport("user32",CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h,uint msg,IntPtr w,IntPtr l);
+    [DllImport("user32",EntryPoint="GetClassLongPtrW")] static extern IntPtr ClassIcon(IntPtr h,int index);
     [DllImport("user32",CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr h,StringBuilder s,int n);
     [DllImport("user32")] static extern bool GetLayeredWindowAttributes(IntPtr h,out uint key,out byte alpha,out uint flags);
     [DllImport("user32")] static extern uint GetClipboardSequenceNumber();
@@ -140,16 +142,60 @@ class PortableProbe {
         using(var im=Clipboard.GetImage()){return new Bitmap(im);}
     }
     static void Selection(){Open(); Drag(10,10,999,509);}
+    static void Paint(IntPtr h,Bitmap image){
+        using(var graphics=Graphics.FromImage(image)){
+            var dc=graphics.GetHdc();
+            try { Check(PrintWindow(h,dc,1),"render client"); }
+            finally {graphics.ReleaseHdc(dc);}
+        }
+    }
     static Bitmap Render(IntPtr h,string name){
         Box frame;Check(GetWindowRect(h,out frame),"window rectangle");
         var image=new Bitmap(frame.right-frame.left,frame.bottom-frame.top,System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-        using(var graphics=Graphics.FromImage(image)){
-            var dc=graphics.GetHdc();
-            try { Check(PrintWindow(h,dc,1),"render "+name); }
-            finally {graphics.ReleaseHdc(dc);}
-        }
+        Paint(h,image);
         image.Save(Path.Combine(Path.GetDirectoryName(exe),name+".png"),System.Drawing.Imaging.ImageFormat.Png);
         return image;
+    }
+    static void CheckIcons(IntPtr h){
+        foreach(int index in new int[]{-14,-34}){
+            var handle=ClassIcon(h,index);
+            Check(handle!=Zero&&handle==ClassIcon(tray,index),"shared window and tray icon");
+            using(var icon=Icon.FromHandle(handle))
+            using(var pixels=icon.ToBitmap()){
+                int n=pixels.Width;
+                var cream=pixels.GetPixel(n/3,n/3);
+                var gold=pixels.GetPixel(n*2/3,n*2/3);
+                var blue=pixels.GetPixel(n/2,n/5);
+                Check(n>=16&&cream.R>cream.B+10&&gold.R>gold.B+30&&cream.B>gold.B&&blue.B>blue.R+20&&pixels.GetPixel(0,0).A==0,"color icon and transparency");
+            }
+        }
+    }
+    static void ContinuousDrag(){
+        Open();
+        CheckIcons(overlay);
+        // Inspect the changing edge and both sides before mouse-up, including reversals.
+        using(var frame=new Bitmap(1100,700,System.Drawing.Imaging.PixelFormat.Format24bppRgb)){
+            SendMessage(overlay,0x201,(IntPtr)1,(IntPtr)Pos(80,200));
+            for(int i=0;i<96;i++){
+                int x=490+19*Math.Abs(i%48-24);
+                SendMessage(overlay,0x200,(IntPtr)1,(IntPtr)Pos(x,500));
+                Paint(overlay,frame);
+                Check(frame.GetPixel(x,295).B==255&&frame.GetPixel(x-30,295).B==224
+                    &&frame.GetPixel(x+30,295).B<180,"selection frame "+i);
+            }
+            SendMessage(overlay,0x202,Zero,(IntPtr)Pos(945,500));
+            SendMessage(overlay,0x201,(IntPtr)1,(IntPtr)Pos(490,270));
+            for(int i=0;i<96;i++){
+                int dx=7*Math.Abs(i%48-24)-60;
+                SendMessage(overlay,0x200,(IntPtr)1,(IntPtr)Pos(490+dx,270));
+                Paint(overlay,frame);
+                Check(frame.GetPixel(80+dx,360).B==255&&frame.GetPixel(110+dx,360).B==224
+                    &&frame.GetPixel(60+dx,360).B<180,"move frame "+i);
+            }
+            SendMessage(overlay,0x202,Zero,(IntPtr)Pos(490,270));
+        }
+        Key(27); Wait(()=>!IsWindow(overlay),"end drag");
+        Pass("192 drag/move frames with intact selection, border and exterior mask");
     }
     static void Test(){
         Start();
@@ -257,7 +303,8 @@ class PortableProbe {
         Quit();Pass("clean exit");
     }
     static void WindowTests(){
-        Send(tray,0x111,6,0);var monitor=Window(panel);Thread.Sleep(750);Render(monitor,"memory").Dispose();Close(monitor);
+        ContinuousDrag();
+        Send(tray,0x111,6,0);var monitor=Window(panel);CheckIcons(monitor);Thread.Sleep(750);Render(monitor,"memory").Dispose();Close(monitor);
         Pass("memory graph lifecycle");
         using(var reference=new Form()){
             reference.StartPosition=FormStartPosition.Manual;
@@ -310,6 +357,7 @@ class PortableProbe {
         Selection();Tool(7);Drag(55,310,130,420);Tool(8);Drag(60,330,120,395);
         Key(80);Wait(()=>!IsWindow(overlay),"composited pin");
         var pinView=Window(pin);Thread.Sleep(180);
+        CheckIcons(pinView);Pass("tray, overlay, tool and pin use matching color icons");
         using(var preview=Render(pinView,"pinned")){
             Check(preview.GetPixel(70,360).R==255&&preview.GetPixel(70,360).G==59,"pin keeps solid over mosaic");
         }
@@ -358,7 +406,12 @@ class PortableProbe {
             try {
                 Check(SetThreadDesktop(d),"enter private desktop "+Marshal.GetLastWin32Error());
                 SetThreadDpiAwarenessContext((IntPtr)(-4));
-                if(keysOnly)Keys();else Test(); status=0;
+#if UPDATE_PROBE
+                Updates(args[2]);
+#else
+                if(keysOnly)Keys();else Test();
+#endif
+                status=0;
             }catch(Exception e){Console.WriteLine("FAIL "+e.Message+" "+e.StackTrace);}
             finally {
                 if(app!=null&&!app.HasExited){
@@ -367,6 +420,11 @@ class PortableProbe {
                     var h=Find(host);if(h!=Zero)Send(h,0x10,0,0);
                     app.WaitForExit(5000);
                 }
+#if UPDATE_PROBE
+                // A failed assertion can occur just after a successful handoff.
+                var child=FindWindow(host,null);
+                if(child!=Zero)PostMessage(child,0x10,Zero,Zero);
+#endif
             }
         });
         t.SetApartmentState(ApartmentState.STA);

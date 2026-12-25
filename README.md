@@ -4,7 +4,9 @@
 
 ## Windows x64 预览版
 
-适用于 Windows 10（1703 或更新版本）和 Windows 11 的 x64 桌面。把 ZIP 解压到可写的独立文件夹，双击 `Tapian.exe`。程序常驻通知区域，鼠标悬停会显示「拓片便携版」。
+适用于 Windows 10（1703 或更新版本）和 Windows 11 的 x64 桌面。把 `Tapian-0.1.1-preview.4-Windows-x64.zip` 解压到可写的独立文件夹，双击 `Tapian.exe`。程序常驻通知区域，鼠标悬停会显示「拓片便携版」。
+
+**本版变化**　拖动选区时，底图、遮罩、标注和工具栏先合成再一次显示，减少闪烁。程序、托盘、窗口和指向程序的快捷方式统一使用「叠片」图标，冰青蓝底上有白色取景角和两枚浅金色方片。右键托盘可管理自动更新。
 
 **左键点图标或按 Ctrl + Alt + S**，在鼠标所在显示器上拖动框选。若旧版正在用这个快捷键，请点便携版图标，右键可设置其他组合键。不同便携版共用一个实例，重复启动会唤起截图。
 
@@ -23,11 +25,20 @@
 
 **隐私与识别**　复制、贴图、保存和识别均使用合成后的选区。请用实色遮挡隐藏敏感信息，马赛克只适合模糊画面。文字识别调用本机 Windows OCR，优先简体中文，其次为繁体中文、英文或系统可用语言。中文识别需要相应的系统语言组件。二维码在本地解码，只复制文本，不自动打开链接。
 
-**更新**　仅点击「检查更新」时读取本项目最近 100 条 GitHub 发布记录，不发送截图或识别内容。只匹配正式版本 `vX.Y.Z` 下同版本的 `Tapian-X.Y.Z-Windows-x64.zip`。有适用更新时先显示说明，确认后交给浏览器下载。程序不会自动安装或覆盖旧版本。
+### Windows 自动更新
+
+**`0.1.1-preview.4` 全新安装默认开启，升级时保留已有设置。** 右键托盘可查看版本和状态、取消勾选「自动更新」或手动「检查更新」。关闭会取消待安装的包，之后手动检查只提示版本。设置和上次检查时间保存在程序旁的 `Tapian.update`。
+
+- 启动约 1–4 分钟后开始检查，到期才联网。后台每 24 小时最多尝试一次，重启也计时。可随时手查。断网、限流或校验失败时后台不弹窗。
+- 预览版接收更高的 Windows x64 预览版和正式版。正式版只接收更高的正式版。只读[本项目 GitHub Releases](https://github.com/liukunpeng0316/Tapian/releases) 最近 100 条记录和对应包，不上传截图、剪贴板、识别内容或快捷键。
+- 下载校验完成后，等延时截图、选区、编辑、贴图及工具窗口全部结束，空闲约 5 秒再原位换包。新版接管托盘和原有快捷键后旧进程退出。主动退出会取消待安装更新。无需服务、计划任务或管理员授权。
+- 保持原文件名和三个解压文件，使用本机可写的独立文件夹。旧文件保存在同目录的 `Tapian-backup-<版本>-*`。文件被占用或交接失败会尝试回滚。若断电或系统阻拦恢复，退出拓片，备份现状，再把备份目录中的三个原文件放回原路径。保留 `Tapian.hotkey` 和 `Tapian.update`。
+
+**从 preview.2 或更早版本首次升级**　旧版无法自动获取预览包。手动下载并核对新 ZIP，先保存选区、关闭贴图、从托盘退出旧版，备份原目录，再把包内三个文件解压到原目录并启动原路径的 `Tapian.exe`。原快捷方式继续可用。也可在独立目录试用，先退出旧实例以免重复启动唤起旧版截图。
 
 ### 在 Windows 上构建
 
-安装 Rust 的 MSVC 工具链及 Visual Studio C++ 桌面生成工具，在仓库根目录用 PowerShell 执行：
+安装 Rust 的 MSVC 工具链及 Visual Studio C++ 桌面生成工具（含 Windows SDK 的 `rc.exe`，用于嵌入图标和版本），在仓库根目录用 PowerShell 执行：
 
 ```powershell
 rustup target add x86_64-pc-windows-msvc
@@ -35,9 +46,11 @@ cargo test --workspace --locked --target x86_64-pc-windows-msvc
 ./windows/build.ps1
 ```
 
-ZIP 会写入 `build/Tapian-<版本>-Windows-x64.zip`，内含程序和许可文件。[Windows 构建记录](https://github.com/liukunpeng0316/Tapian/actions/workflows/windows.yml)
+ZIP 会写入 `build/Tapian-<版本>-Windows-x64.zip`。构建脚本会用更新器验包。发布时保留原始英文资产名，标签为 `vX.Y.Z-preview.N`（勾选预发布）或 `vX.Y.Z`（正式版）。只接受 HTTPS 官方发布链接和本仓库的 GitHub 资产跳转，必须有 API SHA-256、匹配大小且 ZIP 不超过 16 MiB。解压只接受根目录的 `Tapian.exe`（x64 和对应版本，≤32 MiB）、`LICENSE`（≤1 MiB）、`THIRD-PARTY-NOTICES.txt`（≤4 MiB）。校验依赖官方仓库和 GitHub，未另设独立签名。[Windows 构建记录](https://github.com/liukunpeng0316/Tapian/actions/workflows/windows.yml)
 
-本机装有简体中文 OCR 时，可用 `cargo test --workspace --locked --target x86_64-pc-windows-msvc -- --include-ignored` 加跑混排识别，再执行 `./windows/isolated.ps1`。后者解包并启动实际程序，使用合成 PNG 替代桌面像素源，在私有窗口站验证剪贴板，再在独立桌面验证窗口、保存和 F21–F23 热键。测试目录保存在 `build/`。
+构建后执行 `./windows/upgrade-test.ps1`，在私有窗口站从临时低版升级到实际 ZIP 并检验等待、回滚、退出及设置。低版在 `build/` 的独立源码副本内改接本地响应并缩短首次等待，发布程序不含测试源。可单独运行 `cargo test -p tapian-windows --locked --target x86_64-pc-windows-msvc live_reference -- --ignored` 联网核对 preview.2 的官方元数据、重定向和 ZIP 摘要，不运行旧包。
+
+本机装有简体中文 OCR 时，可用 `cargo test --workspace --locked --target x86_64-pc-windows-msvc mixed_ocr -- --ignored` 加跑混排识别，再执行 `./windows/isolated.ps1`。后者解包并启动实际程序，使用合成 PNG 替代桌面像素源，在私有窗口站验证剪贴板，再在独立桌面验证连续拖动、窗口图标、保存和 F21–F23 热键。测试目录保存在 `build/`。
 
 `windows/smoke.ps1` 会读取真实桌面并写入系统剪贴板，只供一次性测试桌面或 CI 使用。
 
