@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $target = 'x86_64-pc-windows-msvc'
+    if (!$env:TAPIAN_OCR_DIR) { $env:TAPIAN_OCR_DIR = Join-Path (Get-Location) 'build/ocr-static' }
     $manifest = [IO.File]::ReadAllText((Resolve-Path windows/Cargo.toml))
     $version = [regex]::Match($manifest,'(?m)^version = "([^"]+)"').Groups[1].Value
     if (-not $Archive) { $Archive = "build/Tapian-$version-Windows-x64.zip" }
@@ -12,7 +13,7 @@ try {
     $src = Join-Path $root 'source'
     $null = New-Item -ItemType Directory -Path "$src/windows"
     Copy-Item -Recurse .cargo,core,Cargo.toml,Cargo.lock $src
-    Copy-Item -Recurse windows/src,windows/resources,windows/build.rs,windows/Cargo.toml "$src/windows"
+    Copy-Item -Recurse windows/src,windows/resources,windows/build.rs,windows/Cargo.toml,windows/prepare-ocr.ps1 "$src/windows"
     # No build feature, runtime switch, mirror URL or unsigned-package path in the distributable.
     function Edit-ProbeSource([string]$file, [string]$pattern, [string]$replacement) {
         $path = Join-Path $src $file

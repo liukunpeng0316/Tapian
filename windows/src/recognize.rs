@@ -13,10 +13,28 @@ use windows::{
     Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Ocr,
+    Qr,
+    Translate,
+    Request,
+}
+
+pub enum Output {
+    Copy(String),
+    Preview(String),
+    Translation {
+        source: String,
+        target: String,
+        pending: Option<crate::translate::PendingSave>,
+    },
+}
+
 pub struct Job {
-    pub result: Receiver<Result<String, String>>,
+    pub result: Receiver<Result<Output, String>>,
     cancel: Arc<AtomicBool>,
-    pub qr: bool,
+    pub kind: Kind,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -24,34 +42,50 @@ impl Drop for Job {
     }
 }
 impl Job {
-    pub fn start(frame: Frame, qr: bool) -> Result<Self, String> {
+    pub fn start(frame: Frame, kind: Kind) -> Result<Self, String> {
+        Self::spawn(kind, move |stop| match kind {
+            Kind::Qr => decode_qr(&frame, stop).map(Output::Copy),
+            Kind::Ocr => ocr(&frame, stop, false).map(Output::Copy),
+            Kind::Translate => ocr(&frame, stop, true).map(Output::Preview),
+            Kind::Request => unreachable!(),
+        })
+    }
+    pub fn send(request: crate::translate::Request, source: String) -> Result<Self, String> {
+        Self::spawn(Kind::Request, move |stop| {
+            let (target, pending) = request.execute(stop)?;
+            Ok(Output::Translation {
+                source,
+                target,
+                pending,
+            })
+        })
+    }
+    fn spawn(
+        kind: Kind,
+        task: impl FnOnce(&AtomicBool) -> Result<Output, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (tx, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         std::thread::Builder::new()
             .spawn(move || {
-                let value = if qr {
-                    decode_qr(&frame, &stop)
-                } else {
-                    ocr(&frame, &stop)
-                };
+                let value = task(&stop);
                 if !stop.load(Ordering::Relaxed) {
                     let _ = tx.send(value);
                 }
             })
             .map_err(|_| "无法启动识别，请稍后重试。")?;
-        Ok(Self { result, cancel, qr })
+        Ok(Self {
+            result,
+            cancel,
+            kind,
+        })
     }
 }
 
-fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
-    let w = frame.width as usize;
-    let h = frame.height as usize;
-    if w * h > 40_000_000 {
-        return Err("请缩小二维码选区后重试。".into());
-    }
-    let mut gray = Vec::with_capacity(w * h);
-    for row in frame.pixels.chunks_exact(w * 4) {
+fn grayscale(frame: &Frame, stop: &AtomicBool) -> Result<Vec<u8>, String> {
+    let mut gray = Vec::with_capacity(frame.pixels.len() / 4);
+    for row in frame.pixels.chunks_exact(frame.width as usize * 4) {
         if stop.load(Ordering::Relaxed) {
             return Err("已取消".into());
         }
@@ -60,6 +94,16 @@ fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
                 .map(|c| ((29 * c[0] as u32 + 150 * c[1] as u32 + 77 * c[2] as u32) >> 8) as u8),
         );
     }
+    Ok(gray)
+}
+
+fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if w * h > 40_000_000 {
+        return Err("请缩小二维码选区后重试。".into());
+    }
+    let gray = grayscale(frame, stop)?;
     let mut decoder = quircs::Quirc::default();
     let mut texts = Vec::new();
     for code in decoder.identify(w, h, &gray).flatten() {
@@ -81,31 +125,53 @@ fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
     }
 }
 
-fn ocr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
+fn ocr(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| "无法启动 Windows 文字识别。")?;
-    let result = read_text(frame, stop);
+    let result = read_text(frame, stop, english);
     unsafe {
         RoUninitialize();
     }
     result
 }
 
-fn read_text(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
-    let engine = [
+fn read_text(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
+    let languages = [
         "zh-Hans-CN",
         "zh-Hans",
         "zh-CN",
         "zh-Hant",
         "en-US",
         "en-GB",
-    ]
-    .into_iter()
-    .find_map(|tag| {
+    ];
+    let create = |tag: &str| {
         let lang = Language::CreateLanguage(&tag.into()).ok()?;
         OcrEngine::TryCreateFromLanguage(&lang).ok()
-    })
-    .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
-    .ok_or("未找到系统 OCR 语言。请在 Windows 语言设置中安装简体中文或英语的文字识别组件。")?;
+    };
+    let engine = if english {
+        // Chinese-only Windows installations split Latin words and corrupt codes.
+        // Only the translation tool can use the bundled English fallback.
+        let native = ["en-US", "en-GB"].into_iter().find_map(create);
+        let Some(engine) = native else {
+            if frame.pixels.len() / 4 > 16_000_000 {
+                return Err("选区过大，请缩小英文文字区域。".into());
+            }
+            return crate::translate::read_english(
+                frame.width,
+                frame.height,
+                grayscale(frame, stop)?,
+                stop,
+            );
+        };
+        engine
+    } else {
+        languages
+            .into_iter()
+            .find_map(create)
+            .or_else(|| OcrEngine::TryCreateFromUserProfileLanguages().ok())
+            .ok_or(
+                "未找到系统 OCR 语言。请在 Windows 语言设置中安装简体中文或英语的文字识别组件。",
+            )?
+    };
     let map_err = |err: windows::core::Error| format!("本机文字识别失败：{err}");
     let max = OcrEngine::MaxImageDimension().map_err(map_err)? as i32;
     if frame.width.max(frame.height) > max {
@@ -187,7 +253,7 @@ mod tests {
                 height: 180,
             })
             .unwrap();
-        let value = ocr(&f, &AtomicBool::new(false)).unwrap();
+        let value = ocr(&f, &AtomicBool::new(false), false).unwrap();
         println!("{value}");
         assert!(value.contains("中文") && value.contains("Tapian") && value.contains("2026"));
     }

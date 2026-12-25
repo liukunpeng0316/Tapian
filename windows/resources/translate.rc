@@ -1,0 +1,23 @@
+210 DIALOGEX 0, 0, 327, 245
+STYLE 0x80c808c0
+EXSTYLE 0x00040000
+CAPTION "拓片 · DeepSeek 翻译"
+FONT 9, "Microsoft YaHei UI"
+BEGIN
+    LTEXT "", 215, 12, 9, 303, 13
+    LTEXT "将发送的文字    ·    不发送图片、剪贴板或历史消息", -1, 12, 27, 303, 12
+    EDITTEXT 211, 12, 41, 303, 45, 0x00200844
+    LTEXT "请核对上方文字。如有敏感内容，先取消并用实色遮挡。", -1, 12, 90, 303, 12
+    LTEXT "DeepSeek API Key", 223, 12, 108, 218, 12
+    EDITTEXT 214, 12, 124, 303, 18, 0x00a0
+    AUTOCHECKBOX "记住密钥", 218, 12, 147, 303, 14
+    PUSHBUTTON "返回原密钥", 222, 244, 103, 71, 18, 0x00000000, 0
+    LTEXT "", 220, 12, 126, 168, 15
+    PUSHBUTTON "更换", 219, 183, 122, 62, 20
+    PUSHBUTTON "忘记", 221, 252, 122, 63, 20
+    LTEXT "", 224, 12, 147, 303, 14
+    AUTOCHECKBOX "已核对文字，同意发送给 DeepSeek，知晓可能产生 API 费用", 216, 12, 170, 303, 14
+    LTEXT "", 217, 12, 190, 303, 19
+    PUSHBUTTON "取消", 2, 153, 214, 58, 21
+    DEFPUSHBUTTON "发送并翻译", 1, 218, 214, 97, 21
+END

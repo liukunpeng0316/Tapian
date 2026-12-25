@@ -27,6 +27,7 @@ pub(super) enum Action {
     Color,
     Undo,
     Ocr,
+    Translate,
     Qr,
     Pin,
     Save,
@@ -36,9 +37,9 @@ pub(super) enum Action {
     Picker,
 }
 use Action::*;
-pub(super) const ACTIONS: [Action; 18] = [
-    Adjust, Full, Window, Rect, Arrow, Pen, Number, Redact, Mosaic, Text, Color, Undo, Ocr, Qr,
-    Pin, Save, Cancel, Copy,
+pub(super) const ACTIONS: &[Action] = &[
+    Adjust, Full, Window, Rect, Arrow, Pen, Number, Redact, Mosaic, Text, Color, Undo, Ocr,
+    Translate, Qr, Pin, Save, Cancel, Copy,
 ];
 
 fn hex(c: COLORREF) -> String {
@@ -61,6 +62,7 @@ impl Action {
             Color => return format!("标注颜色 {} · 选择预设或滴管取色", hex(ink)),
             Undo => "撤销上一笔 · Ctrl + Z",
             Ocr => "识别并复制文字 · 本机识别中英文",
+            Translate => "DeepSeek 翻译 · 本机识别，确认后发送文字",
             Qr => "读取二维码 · 复制内容，不打开链接",
             Pin => "贴图 · P",
             Save => "保存为 PNG · Ctrl + S",
@@ -170,10 +172,11 @@ impl Overlay {
         }
         let hint = if let Some(job) = &self.job {
             Some(
-                if job.qr {
-                    "正在读取二维码 · 点击或按 Esc 取消"
-                } else {
-                    "正在本机识别文字 · 点击或按 Esc 取消"
+                match job.kind {
+                    Kind::Qr => "正在读取二维码 · 点击或按 Esc 取消",
+                    Kind::Ocr => "正在本机识别文字 · 点击或按 Esc 取消",
+                    Kind::Translate => "本机识别中 · 尚未发送 · Esc 取消",
+                    Kind::Request => "正在请求 DeepSeek · Esc 取消等待",
                 }
                 .into(),
             )
@@ -211,6 +214,10 @@ impl Overlay {
                 } else {
                     self.frame.height - height - self.px(8)
                 }
+            } else if bar.top >= self.selection.bottom
+                && bar.bottom + self.px(6) + height <= self.frame.height
+            {
+                bar.bottom + self.px(6)
             } else if bar.top > height + self.px(6) {
                 bar.top - height - self.px(6)
             } else {
@@ -226,6 +233,7 @@ impl Overlay {
     unsafe fn icon(&self, dc: HDC, r: Area, a: Action) {
         let color = match a {
             Copy => rgb(91, 234, 162),
+            Translate => rgb(128, 210, 255),
             Cancel => rgb(255, 135, 124),
             Undo if self.marks.is_empty() => rgb(119, 130, 144),
             _ => rgb(237, 242, 250),
@@ -306,6 +314,7 @@ impl Overlay {
                 stroke(&[(-9, -4), (4, -4), (8, 0), (8, 5), (4, 8), (-2, 8)]);
             }
             Ocr => label("识"),
+            Translate => label("翻译"),
             Qr => {
                 square(-9, -9, 6, 6);
                 square(3, -9, 6, 6);

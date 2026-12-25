@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "tapian-windows"
-version = "0.1.1-preview.4"
+version = "0.1.1-preview.5"
 dependencies = [
  "png",
  "quircs",
@@ -378,6 +378,7 @@ dependencies = [
  "tempfile",
  "windows",
  "windows-sys 0.59.0",
+ "zeroize",
  "zip",
 ]
 

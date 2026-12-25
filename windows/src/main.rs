@@ -15,12 +15,15 @@ mod render;
 #[cfg(windows)]
 mod shortcut;
 #[cfg(windows)]
+mod translate;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod update;
 
 #[cfg(windows)]
 fn main() {
+    translate::worker_entry();
     if let Err(message) = tray::run() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
         let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();

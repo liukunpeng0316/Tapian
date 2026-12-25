@@ -511,6 +511,22 @@ unsafe fn primary(parent: HWND) -> Result<(), String> {
 pub fn run() -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // windows-rs caches agile OCR factories between worker threads.
+        // Keep the MTA alive until the tray host exits.
+        use windows_sys::Win32::System::Com::*;
+        struct Apartment(CO_MTA_USAGE_COOKIE);
+        impl Drop for Apartment {
+            fn drop(&mut self) {
+                unsafe {
+                    CoDecrementMTAUsage(self.0);
+                }
+            }
+        }
+        let mut cookie = null_mut();
+        if CoIncrementMTAUsage(&mut cookie) < 0 {
+            return Err("无法初始化 Windows 识别组件。".into());
+        }
+        let _apartment = Apartment(cookie);
         let name = if let Some(image) = crate::fixture() {
             // Isolated tests in separate worktrees must not activate one another.
             use std::hash::{DefaultHasher, Hash, Hasher};

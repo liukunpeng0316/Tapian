@@ -26,6 +26,59 @@ fn main() {
         return;
     }
     println!("cargo:rerun-if-changed=resources/Tapian.ico");
+    println!("cargo:rerun-if-changed=resources/translate.rc");
+    println!("cargo:rerun-if-changed=prepare-ocr.ps1");
+    println!("cargo:rerun-if-env-changed=TAPIAN_OCR_DIR");
+    let ocr = env::var_os("TAPIAN_OCR_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap())
+                .parent()
+                .unwrap()
+                .join("build/ocr-static")
+        });
+    for file in [
+        "install/lib/leptonica-1.87.0.lib",
+        "build-tess/Release/tesseract55.lib",
+        "eng.traineddata",
+    ] {
+        let path = ocr.join(file);
+        if !path.is_file() {
+            assert!(
+                Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-File",
+                        "prepare-ocr.ps1",
+                        "-Cache"
+                    ])
+                    .arg(&ocr)
+                    .status()
+                    .expect("Cannot launch OCR preparation")
+                    .success(),
+                "English OCR preparation failed"
+            );
+        }
+        assert!(path.is_file(), "Missing {}", path.display());
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    println!(
+        "cargo:rustc-env=TAPIAN_ENGLISH_DATA={}",
+        ocr.join("eng.traineddata").display()
+    );
+    println!(
+        "cargo:rustc-link-search=native={}",
+        ocr.join("build-tess/Release").display()
+    );
+    println!(
+        "cargo:rustc-link-search=native={}",
+        ocr.join("install/lib").display()
+    );
+    println!("cargo:rustc-link-lib=static=tesseract55");
+    println!("cargo:rustc-link-lib=static=leptonica-1.87.0");
+    println!("cargo:rustc-link-lib=libcpmt");
+    println!("cargo:rustc-link-arg-bins=/PDBALTPATH:%_PDB%");
     println!("cargo:rerun-if-env-changed=WindowsSdkDir");
     println!("cargo:rerun-if-env-changed=WindowsSdkVerBinPath");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -64,6 +117,8 @@ BEGIN
 END
 "#
     );
+    let mut script = script;
+    script.push_str(include_str!("resources/translate.rc"));
     fs::write(&rc, script).unwrap();
     let status = Command::new(resource_compiler())
         .args(["/nologo", "/c65001", "/fo"])

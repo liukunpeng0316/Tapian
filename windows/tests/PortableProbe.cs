@@ -125,9 +125,9 @@ partial class PortableProbe {
     static int Px(int value){return (value*dpi+48)/96;}
     static void Click(int x,int y){Drag(x,y,x,y);}
     static void Tool(int index,int right=1000,int bottom=510,int row=0){
-        int columns=Math.Min(18,(1100-Px(16))/Px(36));
+        int columns=Math.Min(19,(1100-Px(16))/Px(36));
         int left=Math.Max(0,right-Px(36)*columns-Px(8));
-        int mainRows=(18+columns-1)/columns;
+        int mainRows=(19+columns-1)/columns;
         int rows=mainRows+(row==0?0:(9+columns-1)/columns);
         int height=rows*Px(34)+Px(8);
         int top=bottom+Px(8);
@@ -279,7 +279,7 @@ partial class PortableProbe {
         var covered=Clipboard.GetText();
         Check(covered.Contains("Tapian")&&!covered.Contains("中文"),"OCR leaked a redacted line");
         Pass("OCR sees only composited pixels");
-        Open();Drag(645,0,1099,226);Tool(13,1100,227);
+        Open();Drag(645,0,1099,226);Tool(14,1100,227);
         Wait(()=>!IsWindow(overlay),"QR");
         var qr=Clipboard.GetText();
         Check(qr.Contains("Tapian QR 123")&&qr.Contains("拓片本地"),"QR "+qr);
@@ -329,12 +329,12 @@ partial class PortableProbe {
             Check(preview.GetPixel(70,370).R==255,"redaction preview");
             Check(preview.GetPixel(50,620).B<200,"dim exterior of selection");
         }
-        Tool(15);
+        Tool(16);
         var cancelled=Window("#32770");
         Send(cancelled,0x111,2,0);
         Wait(()=>!IsWindow(cancelled),"cancel save");
         Check(IsWindow(overlay),"selection lost on cancel save");
-        Tool(15);
+        Tool(16);
         var dialog=Window("#32770");
         var file=Path.Combine(Path.GetDirectoryName(exe),"saved.png");
         IntPtr field=Zero;
@@ -390,9 +390,14 @@ partial class PortableProbe {
         exe=Path.GetFullPath(args[0]);pattern=Path.GetFullPath(args[1]);
         config=Path.Combine(Path.GetDirectoryName(exe),"Tapian.hotkey");
         keysOnly=args.Length==3&&args[2]=="keys";
+#if TRANSLATION_PROBE
+        keysOnly=args.Length>=4&&args[3]=="screens";
+#endif
+#if !TRANSLATION_PROBE
         if(!keysOnly)Check(!File.Exists(config),"use a freshly unpacked package");
         else Check(File.ReadAllText(config).Trim()=="0 134","use probe's own test setting");
         File.WriteAllText(config,"0 134");
+#endif
         if(!keysOnly){
             var s=CreateWindowStation(station,0,0xF037F,Zero);
             Check(s!=Zero&&SetProcessWindowStation(s),"create private station");
@@ -406,7 +411,9 @@ partial class PortableProbe {
             try {
                 Check(SetThreadDesktop(d),"enter private desktop "+Marshal.GetLastWin32Error());
                 SetThreadDpiAwarenessContext((IntPtr)(-4));
-#if UPDATE_PROBE
+#if TRANSLATION_PROBE
+                TranslationTests(args[2],args.Length==5?args[4]:null);
+#elif UPDATE_PROBE
                 Updates(args[2]);
 #else
                 if(keysOnly)Keys();else Test();
@@ -415,6 +422,9 @@ partial class PortableProbe {
             }catch(Exception e){Console.WriteLine("FAIL "+e.Message+" "+e.StackTrace);}
             finally {
                 if(app!=null&&!app.HasExited){
+#if TRANSLATION_PROBE
+                    var view=Find(capture);if(view!=Zero)Send(view,0x10,0,0);
+#endif
                     var alert=Find("#32770");
                     if(alert!=Zero)Send(alert,0x10,0,0);
                     var h=Find(host);if(h!=Zero)Send(h,0x10,0,0);

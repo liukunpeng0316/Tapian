@@ -2,8 +2,11 @@
 mod bar;
 mod input;
 mod marks;
+mod review;
+use crate::recognize::{Kind, Output};
 use bar::Action;
 use marks::Mark;
+use review::Review;
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -230,6 +233,7 @@ struct Overlay {
     mouse: Point,
     draft: Option<input::Draft>,
     job: Option<crate::recognize::Job>,
+    review: Option<Review>,
     windows: Vec<RECT>,
     marks: Vec<Mark>,
     redo: Vec<Mark>,
@@ -284,6 +288,7 @@ impl Overlay {
             },
             draft: None,
             job: None,
+            review: None,
             windows,
             marks: Vec::new(),
             redo: Vec::new(),
@@ -299,6 +304,10 @@ impl Overlay {
             DeleteObject(self.font);
         }
         self.font = crate::render::font(self.px(14), FW_NORMAL);
+        if let Some(mut card) = self.review.take() {
+            card.layout(self);
+            self.review = Some(card);
+        }
     }
 
     fn hit(&self, p: Point) -> Hit {
@@ -339,6 +348,15 @@ impl Overlay {
     }
 
     unsafe fn cursor(&self, p: Point) {
+        if let Some(card) = &self.review {
+            let id = if card.button.contains(p) {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            SetCursor(LoadCursorW(null_mut(), id));
+            return;
+        }
         let hit = self.drag.map(|d| d.hit).unwrap_or_else(|| self.hit(p));
         let id = match hit {
             Hit::Draw if self.tool == Action::Text && !self.picking => IDC_IBEAM,
@@ -484,7 +502,11 @@ impl Overlay {
                 FillRect(dc, &handle.rect(), brush);
             }
         }
-        self.draw_bar(dc);
+        if let Some(card) = &self.review {
+            card.draw(self, dc);
+        } else {
+            self.draw_bar(dc);
+        }
     }
 }
 
@@ -664,6 +686,15 @@ unsafe fn perform(hwnd: HWND, action: Action) {
     if ptr.is_null() {
         return;
     }
+    if (*ptr).review.is_some() {
+        if action == Cancel {
+            (*ptr).review = None;
+            (*ptr).hover = None;
+            SetWindowTextW(hwnd, TITLE);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        return;
+    }
     if (*ptr).job.is_some() {
         if action == Cancel {
             (*ptr).cancel_job(hwnd);
@@ -719,13 +750,20 @@ unsafe fn perform(hwnd: HWND, action: Action) {
                     }
                     result
                 }
-                Ocr | Qr => crate::recognize::Job::start(image, action == Qr).and_then(|job| {
-                    if SetTimer(hwnd, 1, 60, None) == 0 {
-                        return Err("无法启动识别进度。".into());
-                    }
-                    (*ptr).job = Some(job);
-                    Ok(false)
-                }),
+                Ocr | Qr | Translate => {
+                    let kind = match action {
+                        Ocr => Kind::Ocr,
+                        Qr => Kind::Qr,
+                        _ => Kind::Translate,
+                    };
+                    crate::recognize::Job::start(image, kind).and_then(|job| {
+                        if SetTimer(hwnd, 1, 60, None) == 0 {
+                            return Err("无法启动识别进度。".into());
+                        }
+                        (*ptr).job = Some(job);
+                        Ok(false)
+                    })
+                }
                 _ => Ok(false),
             };
             match result {
@@ -751,8 +789,64 @@ unsafe fn poll_job(hwnd: HWND, ptr: *mut Overlay) {
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Err("识别已中止，请重试。".into()),
     };
+    let kind = job.kind;
     (*ptr).cancel_job(hwnd);
-    match value.and_then(|s| crate::bitmap::copy_text(hwnd, &s)) {
+    let result = match value {
+        Ok(Output::Copy(s)) => crate::bitmap::copy_text(hwnd, &s),
+        Ok(Output::Preview(source)) => {
+            // Confirmation pumps window messages. Recheck ownership before
+            // starting the paid request and never start it without a timer.
+            let request = crate::translate::confirm(hwnd, &source);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != ptr as isize {
+                return;
+            }
+            let error = match request {
+                Ok(None) => return,
+                Ok(Some(req)) if SetTimer(hwnd, 1, 60, None) != 0 => {
+                    match crate::recognize::Job::send(req, source) {
+                        Ok(job) => {
+                            (*ptr).job = Some(job);
+                            InvalidateRect(hwnd, null(), 0);
+                            return;
+                        }
+                        Err(e) => {
+                            KillTimer(hwnd, 1);
+                            e
+                        }
+                    }
+                }
+                Ok(Some(_)) => "无法启动翻译进度，尚未发送。".into(),
+                Err(e) => e,
+            };
+            (*ptr).review = Some(Review::new(&*ptr, String::new(), Err(error)));
+            SetWindowTextW(hwnd, w!("拓片 · 翻译提示"));
+            InvalidateRect(hwnd, null(), 0);
+            return;
+        }
+        Ok(Output::Translation {
+            source,
+            target,
+            pending,
+        }) => {
+            let mut card = Review::new(&*ptr, source, Ok(target));
+            card.saved = pending.map(|change| change.commit());
+            let title = match card.saved {
+                Some(true) => w!("拓片 · 翻译完成 · 密钥已保存"),
+                Some(false) => w!("拓片 · 翻译完成 · 密钥保存失败"),
+                None => w!("拓片 · 翻译完成"),
+            };
+            (*ptr).review = Some(card);
+            SetWindowTextW(hwnd, title);
+            return;
+        }
+        Err(e) if matches!(kind, Kind::Translate | Kind::Request) => {
+            (*ptr).review = Some(Review::new(&*ptr, String::new(), Err(e)));
+            SetWindowTextW(hwnd, w!("拓片 · 翻译提示"));
+            return;
+        }
+        Err(e) => Err(e),
+    };
+    match result {
         Ok(()) => {
             DestroyWindow(hwnd);
         }
@@ -761,6 +855,13 @@ unsafe fn poll_job(hwnd: HWND, ptr: *mut Overlay) {
 }
 
 unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
+    if let Some(card) = &mut (*ptr).review {
+        card.pressed = card.button.contains(p);
+        if !card.area.contains(p) {
+            perform(hwnd, Action::Cancel);
+        }
+        return;
+    }
     if (*ptr).job.is_some() {
         (*ptr).cancel_job(hwnd);
         return;
@@ -830,6 +931,19 @@ unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
 
 unsafe fn pointer_move(hwnd: HWND, ptr: *mut Overlay, p: Point, release: bool) {
     let state = &mut *ptr;
+    if let Some(card) = &mut state.review {
+        let on_button = card.button.contains(p);
+        if on_button != card.button.contains(state.mouse) {
+            InvalidateRect(hwnd, &card.button.rect(), 0);
+        }
+        state.mouse = p;
+        if release && std::mem::take(&mut card.pressed) && on_button {
+            review::copy(hwnd, ptr);
+            return;
+        }
+        state.cursor(p);
+        return;
+    }
     let previous = state.hit(state.mouse);
     state.mouse = p;
     let Some(d) = state.drag else {
@@ -903,6 +1017,16 @@ unsafe fn key(hwnd: HWND, ptr: *mut Overlay, k: u16) {
         return;
     }
     if (*ptr).job.is_some() || (*ptr).drag.is_some() {
+        return;
+    }
+    if (*ptr).review.is_some() {
+        match k {
+            VK_RETURN => review::copy(hwnd, ptr),
+            0x43 if ctrl => review::copy(hwnd, ptr),
+            VK_UP | VK_PRIOR => (*ptr).scroll_review(hwnd, -1),
+            VK_DOWN | VK_NEXT => (*ptr).scroll_review(hwnd, 1),
+            _ => {}
+        }
         return;
     }
     if (*ptr).picking {
@@ -1028,6 +1152,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
             pointer_move(hwnd, ptr, Point::from_message(lp), msg == WM_LBUTTONUP);
+            0
+        }
+        WM_MOUSEWHEEL if (*ptr).review.is_some() => {
+            (*ptr).scroll_review(hwnd, -((wp >> 16) as i16 as i32).signum());
             0
         }
         WM_CAPTURECHANGED => {
@@ -1190,9 +1318,42 @@ mod tests {
                 };
                 assert_eq!(view.button(p), Some(action));
             }
-            assert_eq!(view.buttons().count(), 27);
+            assert_eq!(view.buttons().count(), bar::ACTIONS.len() + 9);
         }
     }
+    #[test]
+    fn translation_card_prefers_free_space_and_scrolls_for_long_text() {
+        let mut view = example();
+        unsafe {
+            for dpi in [96, 120, 144, 192] {
+                view.dpi = dpi;
+                if !view.font.is_null() {
+                    DeleteObject(view.font);
+                }
+                view.font = crate::render::font(view.px(14), FW_NORMAL);
+                for selection in [
+                    Area::new(10, 5, 1020, 150),
+                    Area::new(10, 510, 1020, 175),
+                    Area::new(20, 5, 260, 670),
+                    Area::new(820, 5, 260, 670),
+                ] {
+                    view.selection = selection;
+                    let card = Review::new(&view, "Source".into(), Ok("译文".into()));
+                    assert!(card.area.intersection(selection).empty());
+                    assert!(card.area.intersection(view.bounds()) == card.area);
+                    assert!(card.button.intersection(card.area) == card.button);
+                }
+                view.selection = view.bounds();
+                let card =
+                    Review::new(&view, "Source line\r\n".repeat(60), Ok("长译文".repeat(80)));
+                assert!(card.area.intersection(view.bounds()) == card.area);
+                assert!(card.scrollable());
+                let notice = Review::new(&view, String::new(), Err("未识别到文字".into()));
+                assert!(notice.button.empty());
+            }
+        }
+    }
+
     #[test]
     fn export_clips_original_marks_and_keeps_redactions_opaque() {
         let mut view = example();
