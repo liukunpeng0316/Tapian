@@ -11,7 +11,7 @@ use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
         mpsc::{self, Receiver, TryRecvError},
         Arc,
     },
@@ -73,14 +73,26 @@ enum ResultState {
     Ready(Prepared),
 }
 
+const FETCHING: u8 = 0;
+const STAGING: u8 = 1;
+const CANCELLED: u8 = 2;
+
 struct Job {
     rx: Receiver<Result<ResultState, String>>,
-    cancel: Arc<AtomicBool>,
+    phase: Arc<AtomicU8>,
+    worker: Option<std::thread::JoinHandle<()>>,
     manual: bool,
 }
 impl Drop for Job {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
+        // Do not wait on the network at shutdown. Either prevent staging, or
+        // let the writer hand its TempDir to this still-live receiver before
+        // we drop it. Exiting while a background file is open leaks the stage.
+        if self.phase.swap(CANCELLED, Ordering::AcqRel) == STAGING {
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
     }
 }
 
@@ -155,19 +167,22 @@ impl Updates {
         }
         let install = self.enabled() && persisted;
         let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancelled = cancel.clone();
-        std::thread::Builder::new()
+        let phase = Arc::new(AtomicU8::new(FETCHING));
+        let state = phase.clone();
+        let worker = std::thread::Builder::new()
             .spawn(move || {
                 let result = feed::lookup().and_then(|candidate| {
                     let Some(asset) = candidate else {
                         return Ok(ResultState::Current);
                     };
-                    if !install || cancelled.load(Ordering::Acquire) {
+                    if !install || state.load(Ordering::Acquire) == CANCELLED {
                         return Ok(ResultState::Available(asset.version));
                     }
                     let package = feed::download(&asset)?;
-                    if cancelled.load(Ordering::Acquire) {
+                    if state
+                        .compare_exchange(FETCHING, STAGING, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
                         return Err("已取消。".into());
                     }
                     Prepared::new(package).map(ResultState::Ready)
@@ -175,7 +190,12 @@ impl Updates {
                 let _ = tx.send(result);
             })
             .map_err(|e| e.to_string())?;
-        self.job = Some(Job { rx, cancel, manual });
+        self.job = Some(Job {
+            rx,
+            phase,
+            worker: Some(worker),
+            manual,
+        });
         self.status = "正在检查并验证更新…".into();
         Ok(())
     }
@@ -282,7 +302,8 @@ mod tests {
             updates.job = Some(Job {
                 rx,
                 manual,
-                cancel: Arc::default(),
+                phase: Arc::default(),
+                worker: None,
             });
             tx.send(Err("HTTP 429".into())).unwrap();
             assert!(updates.tick(false, 0).is_none());

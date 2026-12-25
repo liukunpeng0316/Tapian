@@ -29,6 +29,9 @@ try {
     Edit-ProbeSource 'windows/src/update/feed.rs' 'fn fetch\(' 'include!("fixture.rs"); fn unused_network('
     # Simulate the new process failing to acknowledge startup, after a real launch.
     Edit-ProbeSource 'windows/src/update/install.rs' 'parent\.to_string\(\)' 'if self.root.ends_with("unready") { "0".into() } else { parent.to_string() }'
+    # Force Quit to race an open file on both fast and slow disks. The lower
+    # test binary must finish local staging and discard its TempDir before exit.
+    Edit-ProbeSource 'windows/src/update/install.rs' 'file\.write_all\(bytes\)\?;' 'if root.ends_with("quit") && *name == "Tapian.exe" { std::thread::sleep(Duration::from_millis(800)); } file.write_all(bytes)?;'
     Copy-Item windows/tests/support/fixture.rs "$src/windows/src/update"
     $build = Join-Path (Get-Location) 'build/updater-test-target'
     cargo build --locked --offline --release --manifest-path "$src/Cargo.toml" --target $target --target-dir $build -p tapian-windows
