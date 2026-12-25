@@ -120,8 +120,24 @@ partial class PortableProbe {
             Quit(); Pass("final packaged app toggle and restart"); return;
         }
         if(test=="rollback") {
-            // Substitute after hash verification. The final read-back must reject it.
-            File.AppendAllText(Path.Combine(Stages()[0],"Tapian.exe"),"changed");
+            // File creation precedes the last write and flush. Acquire exclusive
+            // access and verify the complete candidate before changing a byte.
+            var staged=Path.Combine(Stages().Single(),"Tapian.exe");
+            Wait(()=>{
+                FileStream file;
+                try { file=new FileStream(staged,FileMode.Open,FileAccess.ReadWrite,FileShare.None); }
+                catch(IOException e){
+                    if((e.HResult&0xffff)==32)return false; // ERROR_SHARING_VIOLATION
+                    throw;
+                }
+                using(file)
+                using(var reader=new BinaryReader(file)){
+                    Check(file.Length==expected.Length&&expected.SequenceEqual(reader.ReadBytes(expected.Length)),"intact staged candidate");
+                    file.WriteByte(1);
+                    file.Flush(true);
+                    return true;
+                }
+            },"write completed before rollback test");
         }
         using(var held=test=="locked"?new FileStream(exe,FileMode.Open,FileAccess.Read,FileShare.Read):null) {
             Send(edit,0x100,27,0); Wait(()=>!IsWindow(edit),"cancel draft");
