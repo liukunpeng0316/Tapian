@@ -65,7 +65,7 @@ try {
     $reference.Refresh()
     [Windows.Forms.Application]::DoEvents()
     $app = Start-Process "$temp/Tapian.exe" -PassThru
-    $tray = Wait-For { Find-AppWindow 'Tapian.Tray' } 'tray host'
+    $tray = Wait-For { Find-AppWindow 'Tapian.Portable.Tray' } 'tray host'
     $overlay = Open-Capture
     # Change the source after capture. The clipboard should still contain the frozen blue pixels.
     $reference.BackColor = [Drawing.Color]::LimeGreen

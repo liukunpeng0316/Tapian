@@ -4,14 +4,18 @@ use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    PAINTSTRUCT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemServices::MK_SHIFT;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 struct Pin {
     frame: Frame,
-    zoom_steps: i32,
-    wheel_delta: i32,
+    zoom: f64,
+    alpha: u8,
 }
 
 pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
@@ -30,15 +34,38 @@ pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
 }
 
 pub unsafe fn show(owner: HWND, frame: Frame) -> Result<(), String> {
+    open(owner, frame, 1.0)
+}
+
+pub unsafe fn paste(owner: HWND) -> Result<(), String> {
+    let mut frame = crate::bitmap::from_clipboard(owner)?;
+    let mut cursor: POINT = zeroed();
+    GetCursorPos(&mut cursor);
+    let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return Err("无法确定贴图位置。".into());
+    }
+    let r = info.rcWork;
+    let zoom = 1f64
+        .min((r.right - r.left) as f64 * 0.8 / frame.width as f64)
+        .min((r.bottom - r.top) as f64 * 0.8 / frame.height as f64);
+    frame.x = r.left + (r.right - r.left - (frame.width as f64 * zoom).round() as i32) / 2;
+    frame.y = r.top + (r.bottom - r.top - (frame.height as f64 * zoom).round() as i32) / 2;
+    open(owner, frame, zoom)
+}
+
+unsafe fn open(owner: HWND, frame: Frame, zoom: f64) -> Result<(), String> {
     let hwnd = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
         w!("Tapian.Pin"),
         w!("拓片 · 贴图"),
         WS_POPUP,
         frame.x,
         frame.y,
-        frame.width,
-        frame.height,
+        (frame.width as f64 * zoom).round().max(1.0) as i32,
+        (frame.height as f64 * zoom).round().max(1.0) as i32,
         owner,
         null_mut(),
         GetModuleHandleW(null()),
@@ -50,8 +77,8 @@ pub unsafe fn show(owner: HWND, frame: Frame) -> Result<(), String> {
     // The window owns only the cropped pixels, independently of the capture overlay.
     let state = Box::into_raw(Box::new(Pin {
         frame,
-        zoom_steps: 0,
-        wheel_delta: 0,
+        zoom,
+        alpha: 255,
     }));
     SetLastError(0);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
@@ -61,6 +88,7 @@ pub unsafe fn show(owner: HWND, frame: Frame) -> Result<(), String> {
         DestroyWindow(hwnd);
         return Err(format!("无法初始化贴图：{error}"));
     }
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     Ok(())
 }
@@ -79,14 +107,13 @@ unsafe fn zoom(hwnd: HWND, state: *mut Pin, wp: WPARAM, lp: LPARAM) {
     // A precision wheel can send several sub-detent messages for one notch.
     let delta = (wp >> 16) as i16 as i32;
     let pin = &mut *state;
-    pin.wheel_delta += delta;
-    let next = (pin.zoom_steps + pin.wheel_delta / 120).clamp(-8, 8);
-    pin.wheel_delta %= 120;
-    if pin.zoom_steps == next {
+    if wp as u32 & MK_SHIFT != 0 {
+        pin.alpha = (pin.alpha as i32 + (delta as f64 * 0.17).round() as i32).clamp(51, 255) as u8;
+        SetLayeredWindowAttributes(hwnd, 0, pin.alpha, LWA_ALPHA);
         return;
     }
-    pin.zoom_steps = next;
-    let factor = 1.2_f64.powi(next);
+    let factor = (pin.zoom * (delta as f64 / 1200.0).clamp(-1., 1.).exp()).clamp(0.1, 4.0);
+    pin.zoom = factor;
     let width = (pin.frame.width as f64 * factor).round().max(1.0) as i32;
     let height = (pin.frame.height as f64 * factor).round().max(1.0) as i32;
 
@@ -108,16 +135,22 @@ unsafe fn zoom(hwnd: HWND, state: *mut Pin, wp: WPARAM, lp: LPARAM) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pin;
     match msg {
-        WM_PAINT => {
+        WM_PAINT | WM_PRINTCLIENT => {
             let mut paint: PAINTSTRUCT = zeroed();
-            let dc = BeginPaint(hwnd, &mut paint);
+            let dc = if msg == WM_PAINT {
+                BeginPaint(hwnd, &mut paint)
+            } else {
+                wp as _
+            };
             if !state.is_null() && !dc.is_null() {
                 let mut rect: RECT = zeroed();
                 if GetClientRect(hwnd, &mut rect) != 0 {
                     (*state).frame.paint(dc, 0, 0, rect.right, rect.bottom);
                 }
             }
-            EndPaint(hwnd, &paint);
+            if msg == WM_PAINT {
+                EndPaint(hwnd, &paint);
+            }
             0
         }
         WM_ERASEBKGND => 1,
@@ -127,7 +160,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             DestroyWindow(hwnd);
             0
         }
-        WM_MOUSEWHEEL if !state.is_null() => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+            if !state.is_null() && (msg == WM_MOUSEWHEEL || wp as u32 & MK_SHIFT != 0) =>
+        {
             zoom(hwnd, state, wp, lp);
             0
         }

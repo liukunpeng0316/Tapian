@@ -4,9 +4,26 @@
 
 ## Windows x64 预览版
 
-在 Windows 10（1703 或更新版本）或 Windows 11 的 x64 桌面上，解压 Windows ZIP 后双击 `Tapian.exe`。左键点击通知区域里的取景框图标，或按 **Ctrl + Alt + S**，然后在鼠标所在显示器上拖动框选。松手后可以拖动选区或调整边角。按 **Enter** 复制，**P** 贴图，**Esc** 或右键取消；也可以点击选区旁的操作按钮。贴图能拖动、滚轮缩放，双击或右键关闭。右键托盘图标可退出应用。
+适用于 Windows 10（1703 或更新版本）和 Windows 11 的 x64 桌面。把 ZIP 解压到可写的独立文件夹，双击 `Tapian.exe`。程序常驻通知区域，鼠标悬停会显示「拓片便携版」。
 
-Windows 预览版使用 Win32 界面并复用 Rust 裁剪核心。下面介绍的标注、OCR、可配置快捷键、内存记录与在线更新目前仅在 macOS 版提供。Windows 预览包使用独立分支的构建产物，本轮未加入 macOS 的正式 Release。
+**左键点图标或按 Ctrl + Alt + S**，在鼠标所在显示器上拖动框选。若旧版正在用这个快捷键，请点便携版图标，右键可设置其他组合键。不同便携版共用一个实例，重复启动会唤起截图。
+
+| 想做什么 | Windows 操作 |
+| --- | --- |
+| 选取范围 | Ctrl+A 选整屏，空格选指针下的窗口，也可点窗口工具再点目标。只选当前显示器内的可见画面 |
+| 调整范围 | 拖动内部移动，拖边角调整。方向键移动一个原图像素，Shift+方向键调整上边或右边 |
+| 添加标注 | 在工具栏选矩形、箭头、画笔、编号、实色遮挡、马赛克或文字。悬停看提示，点指针回到选区调整 |
+| 输入文字 | 点击选区输入或粘贴单行，Enter 确认，Esc 放弃输入。Ctrl+Z 撤销标注，Ctrl+Y 或 Ctrl+Shift+Z 重做 |
+| 换色或取色 | 点色块选八种预设色或滴管。点击冻结的原图取色，按 C 取色并复制 HEX，Esc 或右键返回 |
+| 导出 | Enter 或 Ctrl+C 复制，P 贴图，Ctrl+S 保存 PNG。右键或 Esc 取消截图 |
+| 识别 | 点「识」识别文字，点二维码图标读取内容。识别成功自动复制，识别中按 Esc 或点击可取消 |
+| 使用贴图 | 拖动移动，指向目标滚轮缩放，Shift+滚轮调整透明度（20%–100%），双击或右键关闭 |
+
+**右键托盘**可延时 3 秒截图、从剪贴板贴图、录制或恢复截图快捷键、查看内存占用、检查更新或退出。快捷键保存在程序旁的 `Tapian.hotkey`，新组合键注册或保存失败会保留原设置。内存窗口显示整个进程的工作集、最近两分钟曲线和本次峰值，关闭即停止采样。
+
+**隐私与识别**　复制、贴图、保存和识别均使用合成后的选区。请用实色遮挡隐藏敏感信息，马赛克只适合模糊画面。文字识别调用本机 Windows OCR，优先简体中文，其次为繁体中文、英文或系统可用语言。中文识别需要相应的系统语言组件。二维码在本地解码，只复制文本，不自动打开链接。
+
+**更新**　仅点击「检查更新」时读取本项目最近 100 条 GitHub 发布记录，不发送截图或识别内容。只匹配正式版本 `vX.Y.Z` 下同版本的 `Tapian-X.Y.Z-Windows-x64.zip`。有适用更新时先显示说明，确认后交给浏览器下载。程序不会自动安装或覆盖旧版本。
 
 ### 在 Windows 上构建
 
@@ -18,7 +35,11 @@ cargo test --workspace --locked --target x86_64-pc-windows-msvc
 ./windows/build.ps1
 ```
 
-ZIP 会写入 `build/Tapian-<版本>-Windows-x64.zip`。独立分支的 Windows 工作流也会构建并验证这个压缩包。[Windows 构建记录](https://github.com/liukunpeng0316/Tapian/actions/workflows/windows.yml?query=branch%3Awindows%2Fpreview-x64)
+ZIP 会写入 `build/Tapian-<版本>-Windows-x64.zip`，内含程序和许可文件。[Windows 构建记录](https://github.com/liukunpeng0316/Tapian/actions/workflows/windows.yml)
+
+本机装有简体中文 OCR 时，可用 `cargo test --workspace --locked --target x86_64-pc-windows-msvc -- --include-ignored` 加跑混排识别，再执行 `./windows/isolated.ps1`。后者解包并启动实际程序，使用合成 PNG 替代桌面像素源，在私有窗口站验证剪贴板，再在独立桌面验证窗口、保存和 F21–F23 热键。测试目录保存在 `build/`。
+
+`windows/smoke.ps1` 会读取真实桌面并写入系统剪贴板，只供一次性测试桌面或 CI 使用。
 
 ## macOS 安装
 

@@ -1,4 +1,9 @@
 //! A single frozen-monitor selection window, owned by the tray's UI thread.
+mod bar;
+mod input;
+mod marks;
+use bar::Action;
+use marks::Mark;
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -80,6 +85,22 @@ impl Area {
             bottom: self.bottom,
         }
     }
+    fn intersection(self, b: Self) -> Self {
+        Self {
+            left: self.left.max(b.left),
+            top: self.top.max(b.top),
+            right: self.right.min(b.right),
+            bottom: self.bottom.min(b.bottom),
+        }
+    }
+    fn union(self, b: Self) -> Self {
+        Self {
+            left: self.left.min(b.left),
+            top: self.top.min(b.top),
+            right: self.right.max(b.right),
+            bottom: self.bottom.max(b.bottom),
+        }
+    }
     fn excluding(self, b: Self, mut visit: impl FnMut(Self)) {
         if self.empty() {
             return;
@@ -122,19 +143,12 @@ impl Area {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Copy,
-    Pin,
-    Cancel,
-}
-const ACTIONS: [Action; 3] = [Action::Copy, Action::Pin, Action::Cancel];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Hit {
     Create,
     Move,
     Resize(i32, i32),
     Button(Action),
+    Draw,
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +203,7 @@ impl Drag {
                 }
                 r
             }
-            Hit::Button(_) => r,
+            Hit::Button(_) | Hit::Draw => r,
         }
     }
 }
@@ -200,16 +214,24 @@ struct Overlay {
     selection: Area,
     drag: Option<Drag>,
     dpi: i32,
-    black: HDC,
+    black: crate::render::Surface,
     font: HFONT,
+    tool: Action,
+    ink: COLORREF,
+    hover: Option<Action>,
+    palette: bool,
+    picking: bool,
+    mouse: Point,
+    draft: Option<input::Draft>,
+    job: Option<crate::recognize::Job>,
+    windows: Vec<RECT>,
+    marks: Vec<Mark>,
+    redo: Vec<Mark>,
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
         unsafe {
-            if !self.black.is_null() {
-                DeleteDC(self.black);
-            }
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
@@ -218,6 +240,44 @@ impl Drop for Overlay {
 }
 
 impl Overlay {
+    unsafe fn new(
+        owner: HWND,
+        frame: Frame,
+        windows: Vec<RECT>,
+        pos: POINT,
+    ) -> Result<Self, String> {
+        let (x, y) = (frame.x, frame.y);
+        let black = crate::render::Surface::new(&Frame {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+        })?;
+        Ok(Self {
+            owner,
+            frame,
+            selection: Area::default(),
+            drag: None,
+            dpi: 96,
+            black,
+            font: null_mut(),
+            tool: Action::Adjust,
+            ink: bar::COLORS[0].0,
+            hover: None,
+            palette: false,
+            picking: false,
+            mouse: Point {
+                x: pos.x - x,
+                y: pos.y - y,
+            },
+            draft: None,
+            job: None,
+            windows,
+            marks: Vec::new(),
+            redo: Vec::new(),
+        })
+    }
     fn px(&self, n: i32) -> i32 {
         ((n * self.dpi + 48) / 96).max(1)
     }
@@ -227,65 +287,22 @@ impl Overlay {
         if !self.font.is_null() {
             DeleteObject(self.font);
         }
-        self.font = CreateFontW(
-            -self.px(14),
-            0,
-            0,
-            0,
-            FW_NORMAL as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.into(),
-            OUT_DEFAULT_PRECIS.into(),
-            CLIP_DEFAULT_PRECIS.into(),
-            DEFAULT_QUALITY.into(),
-            DEFAULT_PITCH.into(),
-            w!("Microsoft YaHei UI"),
-        );
-    }
-
-    // With no selection this same strip displays the initial capture instructions.
-    fn strip(&self) -> Area {
-        if self.drag.is_some_and(|d| !matches!(d.hit, Hit::Button(_))) {
-            return Area::default();
-        }
-        let (w, h) = (self.frame.width, self.frame.height);
-        let gap = self.px(8);
-        let height = self.px(32).min(h);
-        let r = self.selection;
-        if r.empty() {
-            return Area::new(
-                gap.min(w - 1),
-                (h - height - gap).max(0),
-                self.px(240).min((w - gap).max(1)),
-                height,
-            );
-        }
-        let width = self.px(156).min(w);
-        let x = (r.right - width).clamp(0, w - width);
-        let y = if r.bottom + gap + height <= h {
-            r.bottom + gap
-        } else if r.top >= gap + height {
-            r.top - gap - height
-        } else {
-            (r.bottom - height - gap).clamp(0, h - height)
-        };
-        Area::new(x, y, width, height)
+        self.font = crate::render::font(self.px(14), FW_NORMAL);
     }
 
     fn hit(&self, p: Point) -> Hit {
         let r = self.selection;
+        if let Some(a) = self.button(p) {
+            return Hit::Button(a);
+        }
+        if self.picking
+            || self.tool == Action::Window
+            || (self.tool != Action::Adjust && r.contains(p))
+        {
+            return Hit::Draw;
+        }
         if r.empty() {
             return Hit::Create;
-        }
-        let bar = self.strip();
-        if bar.contains(p) {
-            for (index, action) in ACTIONS.into_iter().enumerate() {
-                if button_area(bar, index).contains(p) {
-                    return Hit::Button(action);
-                }
-            }
         }
         let margin = self.px(7);
         if !r.grow(margin).contains(p) {
@@ -313,7 +330,8 @@ impl Overlay {
     unsafe fn cursor(&self, p: Point) {
         let hit = self.drag.map(|d| d.hit).unwrap_or_else(|| self.hit(p));
         let id = match hit {
-            Hit::Create => IDC_CROSS,
+            Hit::Draw if self.tool == Action::Text && !self.picking => IDC_IBEAM,
+            Hit::Create | Hit::Draw => IDC_CROSS,
             Hit::Move => IDC_SIZEALL,
             Hit::Button(_) => IDC_HAND,
             Hit::Resize(0, _) => IDC_SIZENS,
@@ -335,7 +353,7 @@ impl Overlay {
             // Only changed shading, borders and handles need repainting while the mouse moves.
             old.excluding(current, dirty);
             current.excluding(old, dirty);
-            let margin = self.px(5);
+            let margin = self.px(6);
             for r in [old, current] {
                 if !r.empty() {
                     r.grow(margin).excluding(r.grow(-margin), dirty)
@@ -365,7 +383,20 @@ impl Overlay {
         self.frame
             .paint(dc, 0, 0, self.frame.width, self.frame.height);
         let r = self.selection;
-        if !self.black.is_null() {
+        if self.picking {
+            self.draw_bar(dc);
+            return;
+        }
+        self.draw_marks(
+            dc,
+            Area {
+                left: update.left,
+                top: update.top,
+                right: update.right,
+                bottom: update.bottom,
+            },
+        );
+        {
             let dirty = Area {
                 left: update.left,
                 top: update.top,
@@ -385,7 +416,7 @@ impl Overlay {
                     band.top,
                     band.width(),
                     band.height(),
-                    self.black,
+                    self.black.dc,
                     0,
                     0,
                     1,
@@ -401,7 +432,10 @@ impl Overlay {
             r.excluding(r.grow(-border), |band| {
                 FillRect(dc, &band.rect(), brush);
             });
-            let half = self.px(3);
+            let highlighted = self
+                .drag
+                .map(|d| d.hit)
+                .unwrap_or_else(|| self.hit(self.mouse));
             for (cx, cy) in [
                 (r.left, r.top),
                 ((r.left + r.right) / 2, r.top),
@@ -412,53 +446,16 @@ impl Overlay {
                 ((r.left + r.right) / 2, r.bottom - 1),
                 (r.right - 1, r.bottom - 1),
             ] {
+                let active = matches!(highlighted, Hit::Resize(_, _))
+                    && self.hit(Point { x: cx, y: cy }) == highlighted;
+                let half = self.px(if active { 5 } else { 3 });
+                SetDCBrushColor(dc, if active { 0x00ffdc88 } else { BLUE });
                 let handle = Area::new(cx - half, cy - half, 2 * half + 1, 2 * half + 1);
                 FillRect(dc, &handle.rect(), brush);
             }
         }
-        let bar = self.strip();
-        if bar.empty() {
-            return;
-        }
-        let brush = GetStockObject(DC_BRUSH);
-        SetDCBrushColor(dc, 0x002c2724);
-        FillRect(dc, &bar.rect(), brush);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0x00ffffff);
-        let font = if self.font.is_null() {
-            GetStockObject(DEFAULT_GUI_FONT)
-        } else {
-            self.font
-        };
-        let previous_font = SelectObject(dc, font);
-        if r.empty() {
-            label(dc, bar, w!("拖动框选 · 右键或 Esc 取消"));
-        } else {
-            for (i, text) in [w!("复制"), w!("贴图"), w!("取消")].into_iter().enumerate() {
-                label(dc, button_area(bar, i), text);
-            }
-        }
-        SelectObject(dc, previous_font);
+        self.draw_bar(dc);
     }
-}
-
-fn button_area(bar: Area, index: usize) -> Area {
-    let x = |i: usize| bar.left + (bar.width() * i as i32 / ACTIONS.len() as i32);
-    Area {
-        left: x(index),
-        right: x(index + 1),
-        ..bar
-    }
-}
-
-unsafe fn label(dc: HDC, area: Area, text: *const u16) {
-    DrawTextW(
-        dc,
-        text,
-        -1,
-        &mut area.rect(),
-        DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
-    );
 }
 
 pub unsafe fn register(instance: HINSTANCE) -> Result<(), String> {
@@ -484,30 +481,36 @@ pub unsafe fn show(owner: HWND) -> Result<(), String> {
         SetForegroundWindow(existing);
         return Ok(());
     }
-    let frame = capture_at_cursor()?;
+    let frame = if let Some(path) = crate::fixture() {
+        let pattern =
+            crate::bitmap::decode_png(&std::fs::read(path).map_err(|_| "无法读取测试图")?)
+                .map_err(|_| "测试图无效")?;
+        let canvas = crate::render::Surface::new(&pattern)?;
+        crate::bitmap::capture_dc(
+            canvas.dc,
+            Area::new(0, 0, pattern.width, pattern.height).rect(),
+        )?
+    } else {
+        capture_at_cursor()?
+    };
+    let mut windows = Vec::new();
+    EnumWindows(
+        Some(collect_window),
+        (&mut windows as *mut Vec<RECT>) as isize,
+    );
+    let mut pos: POINT = zeroed();
+    GetCursorPos(&mut pos);
     if frame.width <= 0 || frame.height <= 0 {
         return Err("屏幕尺寸无效".into());
     }
     let (x, y, w, h) = (frame.x, frame.y, frame.width, frame.height);
-    let black = CreateCompatibleDC(null_mut());
-    if !black.is_null() {
-        PatBlt(black, 0, 0, 1, 1, BLACKNESS);
-    }
     // The stack slot owns the frame until WM_NCCREATE transfers it to the window.
-    let mut pending = Some(Box::new(Overlay {
-        owner,
-        frame,
-        selection: Area::default(),
-        drag: None,
-        dpi: 96,
-        black,
-        font: null_mut(),
-    }));
+    let mut pending = Some(Box::new(Overlay::new(owner, frame, windows, pos)?));
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         CLASS,
         TITLE,
-        WS_POPUP,
+        WS_POPUP | WS_CLIPCHILDREN,
         x,
         y,
         w,
@@ -530,40 +533,388 @@ pub unsafe fn show(owner: HWND) -> Result<(), String> {
     Ok(())
 }
 
-// No borrow of window-owned state is held while a call can dispatch input, a modal dialog,
-// clipboard notifications, or WM_NCDESTROY back into the window procedure.
-unsafe fn finish(hwnd: HWND, action: Action) {
-    if action == Action::Cancel {
-        DestroyWindow(hwnd);
-        return;
+unsafe fn warn(hwnd: HWND, s: &str) {
+    MessageBoxW(
+        hwnd,
+        crate::render::wide(s).as_ptr(),
+        TITLE,
+        MB_ICONWARNING | MB_OK,
+    );
+}
+unsafe fn down(k: u16) -> bool {
+    GetKeyState(k as i32) < 0
+}
+
+unsafe extern "system" fn collect_window(hwnd: HWND, lp: LPARAM) -> BOOL {
+    use windows_sys::Win32::Graphics::Dwm::*;
+    if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 || hwnd == GetShellWindow() {
+        return 1;
     }
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Overlay;
-    if ptr.is_null() {
-        return;
+    let mut class = [0u16; 64];
+    let len = GetClassNameW(hwnd, class.as_mut_ptr(), 64);
+    if matches!(
+        String::from_utf16_lossy(&class[..len as usize]).as_str(),
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TapianCaptureOverlay"
+    ) {
+        return 1;
     }
-    let (owner, crop) = {
-        let state = &*ptr;
-        if state.selection.empty() {
+    let mut cloak: u32 = 0;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED as u32,
+        (&mut cloak as *mut u32).cast(),
+        4,
+    );
+    if cloak != 0 {
+        return 1;
+    }
+    let mut r: RECT = zeroed();
+    let status = DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+        (&mut r as *mut RECT).cast(),
+        size_of::<RECT>() as u32,
+    );
+    if (status < 0 || r.left >= r.right || r.top >= r.bottom) && GetWindowRect(hwnd, &mut r) == 0 {
+        return 1;
+    }
+    (*(lp as *mut Vec<RECT>)).push(r);
+    1
+}
+impl Overlay {
+    fn bounds(&self) -> Area {
+        Area::new(0, 0, self.frame.width, self.frame.height)
+    }
+    fn window(&mut self, p: Point) -> bool {
+        for rect in &self.windows {
+            let area = Area {
+                left: rect.left - self.frame.x,
+                top: rect.top - self.frame.y,
+                right: rect.right - self.frame.x,
+                bottom: rect.bottom - self.frame.y,
+            }
+            .intersection(self.bounds());
+            if area.contains(p) {
+                self.selection = area;
+                return true;
+            }
+        }
+        false
+    }
+    fn nudge(&mut self, key: u16, shift: bool) {
+        let r = self.selection;
+        if r.empty() {
             return;
         }
-        (state.owner, state.frame.crop(state.crop_rect()))
-    };
-    let result = crop.and_then(|frame| match action {
-        Action::Copy => copy_to_clipboard(hwnd, &frame),
-        Action::Pin => pin::show(owner, frame),
-        Action::Cancel => Ok(()),
-    });
-    match result {
-        Ok(()) => {
-            DestroyWindow(hwnd);
+        let dx = (key == VK_RIGHT) as i32 - (key == VK_LEFT) as i32;
+        let dy = (key == VK_DOWN) as i32 - (key == VK_UP) as i32;
+        if shift {
+            self.selection.right = (r.right + dx).clamp(r.left + 1, self.frame.width);
+            self.selection.top = (r.top + dy).clamp(0, r.bottom - 1);
+        } else {
+            self.selection = Area::new(
+                (r.left + dx).clamp(0, self.frame.width - r.width()),
+                (r.top + dy).clamp(0, self.frame.height - r.height()),
+                r.width(),
+                r.height(),
+            );
         }
-        Err(message) => {
-            let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-            MessageBoxW(hwnd, text.as_ptr(), TITLE, MB_ICONWARNING | MB_OK);
+    }
+    fn cancel_job(&mut self, hwnd: HWND) {
+        self.job = None;
+        unsafe {
+            KillTimer(hwnd, 1);
+            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
 
+unsafe fn perform(hwnd: HWND, action: Action) {
+    use Action::*;
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Overlay;
+    if ptr.is_null() {
+        return;
+    }
+    if (*ptr).job.is_some() {
+        if action == Cancel {
+            (*ptr).cancel_job(hwnd);
+        }
+        return;
+    }
+    if (*ptr).picking {
+        if action == Cancel {
+            (*ptr).picking = false;
+            InvalidateRect(hwnd, null(), 0);
+        }
+        return;
+    }
+    if action == Cancel {
+        DestroyWindow(hwnd);
+        return;
+    }
+    if !input::accept(hwnd, true) {
+        return;
+    }
+    let state = &mut *ptr;
+    state.palette = action == Color && !state.palette;
+    state.hover = None;
+    match action {
+        Adjust | Window | Rect | Arrow | Pen | Number | Redact | Mosaic | Text => {
+            state.tool = if action == state.tool { Adjust } else { action };
+        }
+        Color => {}
+        Ink(i) => state.ink = bar::COLORS[i].0,
+        Picker => state.picking = true,
+        Full => state.selection = state.bounds(),
+        Undo => {
+            if let Some(m) = state.marks.pop() {
+                state.redo.push(m);
+            }
+        }
+        _ => {
+            if state.selection.empty() {
+                return;
+            }
+            let owner = state.owner;
+            let Ok(image) = state.export() else {
+                warn(hwnd, "无法生成选区图像，请重试。");
+                return;
+            };
+            let result = match action {
+                Pin => pin::show(owner, image).map(|_| true),
+                Copy => copy_to_clipboard(hwnd, &image).map(|_| true),
+                Save => {
+                    let result = crate::bitmap::save_dialog(hwnd, image);
+                    if IsWindow(hwnd) != 0 {
+                        SetFocus(hwnd);
+                    }
+                    result
+                }
+                Ocr | Qr => crate::recognize::Job::start(image, action == Qr).and_then(|job| {
+                    if SetTimer(hwnd, 1, 60, None) == 0 {
+                        return Err("无法启动识别进度。".into());
+                    }
+                    (*ptr).job = Some(job);
+                    Ok(false)
+                }),
+                _ => Ok(false),
+            };
+            match result {
+                Ok(true) => {
+                    DestroyWindow(hwnd);
+                    return;
+                }
+                Err(e) => warn(hwnd, &e),
+                _ => {}
+            }
+        }
+    }
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn poll_job(hwnd: HWND, ptr: *mut Overlay) {
+    use std::sync::mpsc::TryRecvError;
+    let Some(job) = &(*ptr).job else {
+        return;
+    };
+    let value = match job.result.try_recv() {
+        Ok(v) => v,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err("识别已中止，请重试。".into()),
+    };
+    (*ptr).cancel_job(hwnd);
+    match value.and_then(|s| crate::bitmap::copy_text(hwnd, &s)) {
+        Ok(()) => {
+            DestroyWindow(hwnd);
+        }
+        Err(e) => warn(hwnd, &e),
+    }
+}
+
+unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
+    if (*ptr).job.is_some() {
+        (*ptr).cancel_job(hwnd);
+        return;
+    }
+    if !input::accept(hwnd, true) {
+        return;
+    }
+    let state = &mut *ptr;
+    state.mouse = p;
+    if state.picking {
+        state.pick(p);
+        InvalidateRect(hwnd, null(), 0);
+        return;
+    }
+    let hit = state.hit(p);
+    let old = state.selection;
+    if !matches!(hit, Hit::Button(_)) {
+        if state.strip().contains(p) && !old.empty() {
+            return;
+        }
+        state.palette = false;
+        state.hover = None;
+        if state.tool == Action::Window {
+            state.tool = Action::Adjust;
+            let ok = state.window(p);
+            InvalidateRect(hwnd, null(), 0);
+            if !ok {
+                warn(hwnd, "此处没有可选的窗口。");
+            }
+            return;
+        }
+        if hit == Hit::Draw {
+            if state.tool == Action::Text {
+                input::begin(hwnd, p);
+                return;
+            }
+            let value = if state.tool == Action::Number {
+                (state
+                    .marks
+                    .iter()
+                    .filter(|m| m.tool == Action::Number)
+                    .count()
+                    + 1)
+                .to_string()
+            } else {
+                String::new()
+            };
+            state.marks.push(Mark::new(state, p, value));
+            if state.tool == Action::Number {
+                state.redo.clear();
+                InvalidateRect(hwnd, null(), 0);
+                return;
+            }
+        }
+    }
+    state.drag = Some(Drag {
+        hit,
+        origin: p,
+        before: old,
+    });
+    if hit == Hit::Create {
+        state.selection = Area::default();
+    }
+    InvalidateRect(hwnd, null(), 0);
+    SetCapture(hwnd);
+}
+
+unsafe fn pointer_move(hwnd: HWND, ptr: *mut Overlay, p: Point, release: bool) {
+    let state = &mut *ptr;
+    let previous = state.hit(state.mouse);
+    state.mouse = p;
+    let Some(d) = state.drag else {
+        let current = state.hit(p);
+        if previous != current
+            && (matches!(previous, Hit::Resize(_, _)) || matches!(current, Hit::Resize(_, _)))
+        {
+            let box_ = state.selection;
+            let margin = state.px(6);
+            box_.grow(margin).excluding(box_.grow(-margin), |part| {
+                InvalidateRect(hwnd, &part.rect(), 0);
+            });
+        }
+        let hover = state.button(p);
+        if hover != state.hover || state.picking {
+            state.hover = hover;
+            InvalidateRect(hwnd, null(), 0);
+        }
+        state.cursor(p);
+        return;
+    };
+    let old = state.selection;
+    let strip = state.strip();
+    if d.hit == Hit::Draw {
+        if let Some(m) = state.marks.last_mut() {
+            let dirty = m.extend(p);
+            if !dirty.empty() {
+                InvalidateRect(hwnd, &dirty.rect(), 0);
+            }
+        }
+    } else {
+        state.selection = d.selection(p, state.frame.width, state.frame.height);
+    }
+    if release {
+        if d.hit == Hit::Create {
+            state.marks.clear();
+            state.redo.clear();
+        }
+        if d.hit == Hit::Draw {
+            if p == d.origin && state.tool != Action::Pen {
+                state.marks.pop();
+            } else {
+                state.redo.clear();
+            }
+        }
+        state.drag = None;
+    }
+    state.invalidate(hwnd, old, strip);
+    state.cursor(p);
+    if release {
+        let action = match d.hit {
+            Hit::Button(a) if state.button(p) == Some(a) => Some(a),
+            _ => None,
+        };
+        if GetCapture() == hwnd {
+            ReleaseCapture();
+        }
+        if let Some(action) = action {
+            perform(hwnd, action);
+        } else {
+            InvalidateRect(hwnd, null(), 0);
+        }
+    }
+}
+
+unsafe fn key(hwnd: HWND, ptr: *mut Overlay, k: u16) {
+    let ctrl = down(VK_CONTROL);
+    let shift = down(VK_SHIFT);
+    if k == VK_ESCAPE {
+        perform(hwnd, Action::Cancel);
+        return;
+    }
+    if (*ptr).job.is_some() || (*ptr).drag.is_some() {
+        return;
+    }
+    if (*ptr).picking {
+        if k == 0x43 && !ctrl && !down(VK_MENU) {
+            let mouse = (*ptr).mouse;
+            if let Some(s) = (*ptr).pick(mouse) {
+                if let Err(e) = crate::bitmap::copy_text(hwnd, &s) {
+                    warn(hwnd, &e);
+                }
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        return;
+    }
+    match k {
+        VK_RETURN => perform(hwnd, Action::Copy),
+        0x43 if ctrl => perform(hwnd, Action::Copy),
+        0x50 if !ctrl && !down(VK_MENU) => perform(hwnd, Action::Pin),
+        0x53 if ctrl => perform(hwnd, Action::Save),
+        0x41 if ctrl => perform(hwnd, Action::Full),
+        0x59 | 0x5a if ctrl && (k == 0x59 || shift) => {
+            if let Some(mark) = (*ptr).redo.pop() {
+                (*ptr).marks.push(mark);
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        0x5a if ctrl => perform(hwnd, Action::Undo),
+        VK_SPACE => {
+            let mouse = (*ptr).mouse;
+            if !(*ptr).window(mouse) {
+                warn(hwnd, "此处没有可选的窗口。");
+            }
+            InvalidateRect(hwnd, null(), 0);
+        }
+        VK_UP | VK_DOWN | VK_LEFT | VK_RIGHT => {
+            (*ptr).nudge(k, shift);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        _ => {}
+    }
+}
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_NCCREATE {
         let create = &*(lp as *const CREATESTRUCTW);
@@ -586,6 +937,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             (*ptr).update_dpi(hwnd);
             0
         }
+        WM_CTLCOLOREDIT if (*ptr).draft.is_some() => {
+            let dc = wp as HDC;
+            let color = (*ptr).ink;
+            let bg = marks::contrast(color);
+            SetTextColor(dc, color);
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            GetStockObject(DC_BRUSH) as LRESULT
+        }
+        WM_COMMAND
+            if (wp >> 16) as u32 == EN_CHANGE
+                && (*ptr).draft.as_ref().is_some_and(|d| d.hwnd == lp as HWND) =>
+        {
+            input::layout(ptr);
+            0
+        }
         WM_DISPLAYCHANGE | WM_CLOSE => {
             DestroyWindow(hwnd);
             0
@@ -596,6 +963,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             0
         }
         WM_ERASEBKGND => 1,
+        WM_PRINTCLIENT if wp != 0 => {
+            (*ptr).paint(wp as HDC, (*ptr).bounds().rect());
+            0
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
@@ -617,84 +988,33 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_LBUTTONDOWN => {
-            let point = Point::from_message(lp);
-            {
-                let state = &mut *ptr;
-                let old = state.selection;
-                let strip = state.strip();
-                let hit = state.hit(point);
-                state.drag = Some(Drag {
-                    hit,
-                    origin: point,
-                    before: old,
-                });
-                if hit == Hit::Create {
-                    state.selection = Area::default();
-                }
-                state.invalidate(hwnd, old, strip);
-            }
-            SetCapture(hwnd);
+            pointer_down(hwnd, ptr, Point::from_message(lp));
             0
         }
         WM_MOUSEMOVE | WM_LBUTTONUP => {
-            let point = Point::from_message(lp);
-            let release = msg == WM_LBUTTONUP;
-            let action = {
-                let state = &mut *ptr;
-                let old = state.selection;
-                let strip = state.strip();
-                let drag = state.drag;
-                if let Some(d) = drag {
-                    state.selection = d.selection(point, state.frame.width, state.frame.height);
-                }
-                if release {
-                    state.drag = None;
-                }
-                state.invalidate(hwnd, old, strip);
-                state.cursor(point);
-                if release {
-                    match drag.map(|d| d.hit) {
-                        Some(Hit::Button(a)) if state.hit(point) == Hit::Button(a) => Some(a),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
-            if release && GetCapture() == hwnd {
-                ReleaseCapture();
-            }
-            if let Some(a) = action {
-                finish(hwnd, a);
-            }
+            pointer_move(hwnd, ptr, Point::from_message(lp), msg == WM_LBUTTONUP);
             0
         }
         WM_CAPTURECHANGED => {
-            let state = &mut *ptr;
-            if let Some(d) = state.drag {
-                let old = state.selection;
-                let strip = state.strip();
-                state.drag = None;
-                state.selection = d.before;
-                state.invalidate(hwnd, old, strip);
+            if let Some(d) = (*ptr).drag.take() {
+                if d.hit == Hit::Draw {
+                    (*ptr).marks.pop();
+                }
+                (*ptr).selection = d.before;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_KEYDOWN => {
-            let code = wp as u16;
-            match code {
-                VK_ESCAPE => finish(hwnd, Action::Cancel),
-                VK_RETURN => finish(hwnd, Action::Copy),
-                0x43 if GetKeyState(VK_CONTROL.into()) < 0 => finish(hwnd, Action::Copy),
-                0x50 if GetKeyState(VK_CONTROL.into()) >= 0 && GetKeyState(VK_MENU.into()) >= 0 => {
-                    finish(hwnd, Action::Pin)
-                }
-                _ => {}
-            }
+            key(hwnd, ptr, wp as u16);
             0
         }
         WM_RBUTTONUP => {
-            finish(hwnd, Action::Cancel);
+            perform(hwnd, Action::Cancel);
+            0
+        }
+        WM_TIMER if wp == 1 => {
+            poll_job(hwnd, ptr);
             0
         }
         WM_NCDESTROY => {
@@ -715,6 +1035,86 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 mod tests {
     use super::*;
 
+    fn example() -> Overlay {
+        let mut pattern =
+            crate::bitmap::decode_png(include_bytes!("../tests/pattern.png")).unwrap();
+        pattern.x = -1100;
+        pattern.y = -300;
+        let rect = RECT {
+            left: -1190,
+            top: -310,
+            right: -800,
+            bottom: 0,
+        };
+        unsafe {
+            Overlay::new(null_mut(), pattern, vec![rect], POINT { x: -1050, y: -280 }).unwrap()
+        }
+    }
+    #[test]
+    fn clipped_window_and_pixel_nudge_at_negative_origin() {
+        let mut view = example();
+        assert!(view.window(view.mouse));
+        assert!(view.selection == Area::new(0, 0, 300, 300));
+        view.dpi = 192;
+        view.nudge(VK_LEFT, false);
+        view.nudge(VK_DOWN, false);
+        view.nudge(VK_RIGHT, true);
+        view.nudge(VK_UP, true);
+        assert!(view.selection == Area::new(0, 0, 301, 301));
+        view.selection = Area::new(10, 10, 1, 1);
+        view.nudge(VK_LEFT, true);
+        view.nudge(VK_DOWN, true);
+        assert!(view.selection == Area::new(10, 10, 1, 1));
+        assert_eq!(
+            view.sample(Point { x: 1, y: 500 }),
+            Some(crate::render::rgb(32, 144, 224))
+        );
+        assert!(view.sample(Point { x: 1100, y: 1 }).is_none());
+    }
+    #[test]
+    fn toolbar_wraps_and_all_colors_stay_reachable() {
+        let mut view = example();
+        for dpi in [96, 120, 144, 192, 240] {
+            view.dpi = dpi;
+            view.selection = view.bounds();
+            view.palette = true;
+            let bar = view.strip();
+            assert!(bar.intersection(view.bounds()) == bar);
+            for (action, button) in view.buttons() {
+                assert!(button.intersection(bar) == button);
+                let p = Point {
+                    x: button.left + 1,
+                    y: button.top + 1,
+                };
+                assert_eq!(view.button(p), Some(action));
+            }
+            assert_eq!(view.buttons().count(), 27);
+        }
+    }
+    #[test]
+    fn export_clips_original_marks_and_keeps_redactions_opaque() {
+        let mut view = example();
+        view.selection = Area::new(50, 200, 100, 100);
+        view.tool = Action::Redact;
+        let mut mark = Mark::new(&view, Point { x: 75, y: 230 }, String::new());
+        mark.extend(Point { x: 200, y: 350 });
+        view.marks.push(mark);
+        view.tool = Action::Mosaic;
+        let mut m = Mark::new(&view, Point { x: 80, y: 230 }, String::new());
+        m.extend(Point { x: 140, y: 295 });
+        view.marks.push(m);
+        view.selection = Area::new(60, 210, 160, 130);
+        let frame = unsafe { view.export() }.unwrap();
+        assert_eq!((frame.x, frame.y), (-1040, -90));
+        let pixel = |x: usize, y: usize| {
+            let i = (y * 160 + x) * 4;
+            &frame.pixels[i..i + 4]
+        };
+        assert_eq!(pixel(55, 55), [48, 59, 255, 255]);
+        assert_eq!(pixel(98, 55), [224, 144, 32, 255]);
+        assert_eq!(pixel(75, 95), [224, 144, 32, 255]);
+        assert!(frame.pixels.iter().skip(3).step_by(4).all(|a| *a == 255));
+    }
     #[test]
     fn reversed_drag_covers_both_screen_edges() {
         let drag = Drag {

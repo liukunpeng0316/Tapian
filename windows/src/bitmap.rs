@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 use snapcore::{snap_crop, PixelRect};
+use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
     GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND, POINT,
 };
@@ -14,13 +15,16 @@ use windows_sys::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
+use windows_sys::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows_sys::Win32::System::DataExchange::{GetClipboardData, RegisterClipboardFormatW};
+use windows_sys::Win32::System::Memory::GlobalSize;
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
 };
-use windows_sys::Win32::System::Ole::CF_DIB;
+use windows_sys::Win32::System::Ole::{CF_BITMAP, CF_DIB, CF_UNICODETEXT};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 pub struct Frame {
@@ -171,7 +175,6 @@ impl Frame {
 }
 
 struct CaptureSurface {
-    screen: HDC,
     memory: HDC,
     bitmap: HBITMAP,
 }
@@ -184,9 +187,6 @@ impl Drop for CaptureSurface {
             }
             if !self.bitmap.is_null() {
                 DeleteObject(self.bitmap);
-            }
-            if !self.screen.is_null() {
-                ReleaseDC(null_mut(), self.screen);
             }
         }
     }
@@ -203,7 +203,20 @@ pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
     if monitor.is_null() || GetMonitorInfoW(monitor, &mut info) == 0 {
         return Err(win_error("无法读取显示器范围"));
     }
-    let bounds = info.rcMonitor;
+    let screen = GetDC(null_mut());
+    if screen.is_null() {
+        return Err(win_error("无法打开桌面设备"));
+    }
+    let result = capture_dc(screen, info.rcMonitor);
+    ReleaseDC(null_mut(), screen);
+    result
+}
+
+// Both real captures and the isolated synthetic test exercise BitBlt and GetDIBits.
+pub unsafe fn capture_dc(
+    screen: HDC,
+    bounds: windows_sys::Win32::Foundation::RECT,
+) -> Result<Frame, String> {
     let width = bounds
         .right
         .checked_sub(bounds.left)
@@ -214,18 +227,14 @@ pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
         .ok_or("显示器高度无效")?;
     let mut pixels = pixel_buffer(width, height)?;
     let mut surface = CaptureSurface {
-        screen: GetDC(null_mut()),
         memory: null_mut(),
         bitmap: null_mut(),
     };
-    if surface.screen.is_null() {
-        return Err(win_error("无法打开桌面设备"));
-    }
-    surface.memory = CreateCompatibleDC(surface.screen);
+    surface.memory = CreateCompatibleDC(screen);
     if surface.memory.is_null() {
         return Err(win_error("无法分配绘图设备"));
     }
-    surface.bitmap = CreateCompatibleBitmap(surface.screen, width, height);
+    surface.bitmap = CreateCompatibleBitmap(screen, width, height);
     if surface.bitmap.is_null() {
         return Err(win_error("无法分配桌面位图"));
     }
@@ -239,7 +248,7 @@ pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
         0,
         width,
         height,
-        surface.screen,
+        screen,
         bounds.left,
         bounds.top,
         SRCCOPY | CAPTUREBLT,
@@ -253,7 +262,7 @@ pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
     }
     let mut dib = bitmap_info(width, -height);
     if GetDIBits(
-        surface.screen,
+        screen,
         surface.bitmap,
         0,
         height as u32,
@@ -294,7 +303,7 @@ pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String
         return Err("缺少剪贴板所属窗口".into());
     }
     let size = frame.clipboard_size().ok_or("剪贴板图像尺寸无效")?;
-    let mut memory = ClipboardMemory(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size));
+    let memory = ClipboardMemory(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size));
     if memory.0.is_null() {
         return Err(win_error("无法分配剪贴板内存"));
     }
@@ -309,6 +318,10 @@ pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String
     }
     written?;
 
+    write_data(owner, CF_DIB.into(), memory)
+}
+
+unsafe fn write_data(owner: HWND, format: u32, mut memory: ClipboardMemory) -> Result<(), String> {
     // Another application may hold the clipboard briefly. Prepare the complete
     // DIB before opening it so the lock and ownership change are both short.
     let mut attempts = 0;
@@ -321,8 +334,8 @@ pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String
     }
     let result = if EmptyClipboard() == 0 {
         Err(win_error("无法清空剪贴板"))
-    } else if SetClipboardData(u32::from(CF_DIB), memory.0).is_null() {
-        Err(win_error("无法写入剪贴板图像"))
+    } else if SetClipboardData(format, memory.0).is_null() {
+        Err(win_error("无法写入剪贴板"))
     } else {
         memory.0 = null_mut(); // Windows owns the HGLOBAL after SetClipboardData succeeds.
         Ok(())
@@ -333,9 +346,224 @@ pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String
     result
 }
 
+pub unsafe fn copy_text(owner: HWND, text: &str) -> Result<(), String> {
+    if text.is_empty() || text.contains('\0') {
+        return Err("内容为空或包含无法复制的字符。".into());
+    }
+    let value = crate::render::wide(text);
+    let memory = ClipboardMemory(GlobalAlloc(GMEM_MOVEABLE, value.len() * 2));
+    if memory.0.is_null() {
+        return Err("无法分配剪贴板内存".into());
+    }
+    let p = GlobalLock(memory.0);
+    if p.is_null() {
+        return Err("无法访问剪贴板内存".into());
+    }
+    ptr::copy_nonoverlapping(value.as_ptr(), p.cast(), value.len());
+    GlobalUnlock(memory.0);
+    write_data(owner, CF_UNICODETEXT.into(), memory)
+}
+
+pub unsafe fn clipboard_text(owner: HWND) -> Option<String> {
+    if OpenClipboard(owner) == 0 {
+        return None;
+    }
+    let data = GetClipboardData(CF_UNICODETEXT.into());
+    let mut result = None;
+    if !data.is_null() {
+        let ptr = GlobalLock(data);
+        if !ptr.is_null() {
+            let s =
+                std::slice::from_raw_parts(ptr.cast::<u16>(), (GlobalSize(data) / 2).min(65536));
+            result = Some(String::from_utf16_lossy(
+                &s[..s.iter().position(|&v| v == 0).unwrap_or(s.len())],
+            ));
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    result
+}
+
+pub unsafe fn from_clipboard(owner: HWND) -> Result<Frame, String> {
+    if OpenClipboard(owner) == 0 {
+        return Err("暂时无法打开剪贴板，请重试。".into());
+    }
+    let bitmap = GetClipboardData(CF_BITMAP.into());
+    let mut shape: BITMAP = zeroed();
+    let result = if !bitmap.is_null()
+        && GetObjectW(
+            bitmap,
+            size_of::<BITMAP>() as i32,
+            (&mut shape as *mut BITMAP).cast(),
+        ) != 0
+    {
+        read_bitmap(bitmap, shape.bmWidth, shape.bmHeight)
+    } else {
+        let png = GetClipboardData(RegisterClipboardFormatW(w!("PNG")));
+        if png.is_null() || GlobalSize(png) > 128 * 1024 * 1024 {
+            Err("请先复制一张图片。".into())
+        } else {
+            let data = GlobalLock(png);
+            if data.is_null() {
+                Err("无法读取剪贴板图片。".into())
+            } else {
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), GlobalSize(png)).to_vec();
+                GlobalUnlock(png);
+                CloseClipboard();
+                return decode_png(&bytes).map_err(|_| "无法打开剪贴板里的 PNG 图片。".into());
+            }
+        }
+    };
+    CloseClipboard();
+    result
+}
+
+unsafe fn read_bitmap(bitmap: HBITMAP, width: i32, height: i32) -> Result<Frame, String> {
+    if frame_size(width, height).is_none_or(|n| n > 512 * 1024 * 1024) {
+        return Err("图片过大或尺寸无效".into());
+    }
+    let mut pixels = pixel_buffer(width, height)?;
+    let mut dib = bitmap_info(width, -height);
+    let dc = GetDC(null_mut());
+    if dc.is_null() {
+        return Err("无法读取图片".into());
+    }
+    let n = GetDIBits(
+        dc,
+        bitmap,
+        0,
+        height as u32,
+        pixels.as_mut_ptr().cast(),
+        &mut dib,
+        DIB_RGB_COLORS,
+    );
+    ReleaseDC(null_mut(), dc);
+    if n != height {
+        return Err("剪贴板图片格式不支持。".into());
+    }
+    for a in pixels.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    Ok(Frame {
+        x: 0,
+        y: 0,
+        width,
+        height,
+        pixels,
+    })
+}
+
+pub fn decode_png(bytes: &[u8]) -> Result<Frame, Box<dyn std::error::Error>> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info()?;
+    let (w, h) = reader.info().size();
+    if u64::from(w) * u64::from(h) > 64 * 1024 * 1024 {
+        return Err("图片过大".into());
+    }
+    let mut buf = vec![0; reader.output_buffer_size().ok_or("无效图片")?];
+    let info = reader.next_frame(&mut buf)?;
+    let mut pixels = Vec::with_capacity(info.width as usize * info.height as usize * 4);
+    for sample in buf[..info.buffer_size()].chunks_exact(info.color_type.samples()) {
+        let (r, g, b, a) = match *sample {
+            [v] => (v, v, v, 255),
+            [v, a] => (v, v, v, a),
+            [r, g, b] => (r, g, b, 255),
+            [r, g, b, a] => (r, g, b, a),
+            _ => return Err("无效图片".into()),
+        };
+        let white = |v: u8| 255 - ((255 - v as u32) * a as u32 / 255) as u8;
+        pixels.extend_from_slice(&[white(b), white(g), white(r), 255]);
+    }
+    Ok(Frame {
+        x: 0,
+        y: 0,
+        width: info.width as i32,
+        height: info.height as i32,
+        pixels,
+    })
+}
+
+pub fn save_png(
+    path: &std::path::Path,
+    mut image: Frame,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // Encode beside the destination. Only a complete PNG may replace an existing file.
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("路径无效")?)?;
+    for p in image.pixels.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    let mut encoder = png::Encoder::new(tmp.as_file_mut(), image.width as u32, image.height as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image.pixels)?;
+    writer.finish()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+pub unsafe fn save_dialog(hwnd: HWND, frame: Frame) -> Result<bool, String> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let mut name = vec![0u16; 32768];
+    for (to, ch) in name.iter_mut().zip("拓片.png".encode_utf16()) {
+        *to = ch;
+    }
+    let mut dialog: OPENFILENAMEW = zeroed();
+    dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = hwnd;
+    dialog.lpstrFilter = w!("PNG 图片 (*.png)\0*.png\0");
+    dialog.lpstrDefExt = w!("png");
+    dialog.lpstrFile = name.as_mut_ptr();
+    dialog.nMaxFile = name.len() as u32;
+    dialog.Flags = OFN_OVERWRITEPROMPT
+        | OFN_PATHMUSTEXIST
+        | OFN_NOCHANGEDIR
+        | OFN_EXPLORER
+        | OFN_DONTADDTORECENT;
+    if GetSaveFileNameW(&mut dialog) == 0 {
+        return if CommDlgExtendedError() == 0 {
+            Ok(false)
+        } else {
+            Err("无法打开保存窗口。".into())
+        };
+    }
+    let end = name.iter().position(|&u| u == 0).unwrap_or(name.len());
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&name[..end]));
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
+        return Err("请使用 .png 后缀。".into());
+    }
+    save_png(&path, frame).map_err(|e| format!("保存 PNG 失败：{e}"))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn png_round_trip_and_failed_replacement_preserve_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("拓片.png");
+        std::fs::write(&path, b"old").unwrap();
+        let pattern = include_bytes!("../tests/pattern.png");
+        let frame = decode_png(pattern).unwrap();
+        save_png(&path, frame).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let decoded = decode_png(&saved).unwrap();
+        assert_eq!(decoded.pixels, decode_png(pattern).unwrap().pixels);
+        let mut invalid = decode_png(pattern).unwrap();
+        invalid.pixels.truncate(12);
+        assert!(save_png(&path, invalid).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), saved);
+        assert!(decode_png(b"not an image").is_err());
+    }
 
     #[test]
     fn negative_monitor_origin_crop_exports_bottom_up_dib() {
