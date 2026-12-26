@@ -424,6 +424,8 @@ partial class PortableProbe {
                 Updates(args[2]);
 #elif PERF_PROBE
                 Benchmark(args);
+#elif SAVE_PROBE
+                SaveTests(args[2],int.Parse(args[3]));
 #else
                 if(keysOnly)Keys();else Test();
 #endif
