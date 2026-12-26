@@ -170,6 +170,17 @@ impl Overlay {
                 }
             }
         }
+        if let Some((area, s)) = self.hint() {
+            fill(dc, area.rect(), bg);
+            text(dc, area.rect(), &s, 0xffffff, DT_CENTER);
+        }
+        SelectObject(dc, old);
+    }
+
+    // Dirty the actual old and new rectangles, including a picker hint
+    // that jumps from below the pointer to above it at mid-screen.
+    pub(super) fn hint(&self) -> Option<(Area, String)> {
+        let bar = self.strip();
         let hint = if let Some(job) = &self.job {
             Some(
                 match job.kind {
@@ -223,11 +234,10 @@ impl Overlay {
             } else {
                 bar.bottom + self.px(6)
             };
-            let area = Area::new(x, y, width, height);
-            fill(dc, area.rect(), bg);
-            text(dc, area.rect(), &s, 0xffffff, DT_CENTER);
+            Some((Area::new(x, y, width, height), s))
+        } else {
+            None
         }
-        SelectObject(dc, old);
     }
 
     unsafe fn icon(&self, dc: HDC, r: Area, a: Action) {

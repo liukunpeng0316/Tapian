@@ -61,24 +61,44 @@ pub unsafe fn text(dc: HDC, mut rect: RECT, s: &str, color: COLORREF, alignment:
 
 pub struct Surface {
     pub dc: HDC,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub(crate) len: usize,
     bmp: HBITMAP,
     bits: *mut u8,
     old: HGDIOBJ,
 }
 impl Surface {
     pub unsafe fn new(frame: &Frame) -> Result<Self, String> {
-        let out = Self::blank(frame.width, frame.height)?;
+        let mut out = Self::blank(frame.width, frame.height)?;
+        if frame.pixels.len() != out.len {
+            return Err("图像长度无效".into());
+        }
+        out.x = frame.x;
+        out.y = frame.y;
         std::ptr::copy_nonoverlapping(frame.pixels.as_ptr(), out.bits, frame.pixels.len());
         Ok(out)
     }
 
     pub unsafe fn blank(width: i32, height: i32) -> Result<Self, String> {
+        // DIB sections have a DWORD size and a DWORD-aligned stride. Reject
+        // impossible dimensions before negating the height or touching bits.
+        let len = crate::bitmap::frame_size(width, height)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or("图像尺寸无效")?;
         let dc = CreateCompatibleDC(null_mut());
         if dc.is_null() {
             return Err("无法创建绘图设备".into());
         }
         let mut out = Self {
             dc,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            len,
             bmp: null_mut(),
             bits: null_mut(),
             old: null_mut(),
@@ -101,15 +121,10 @@ impl Surface {
         out.bits = bits.cast();
         Ok(out)
     }
-    pub unsafe fn commit(&self, frame: &mut Frame) -> Result<(), String> {
-        if GdiFlush() == 0 {
-            return Err("绘制标注失败，请重试。".into());
-        }
-        std::ptr::copy_nonoverlapping(self.bits, frame.pixels.as_mut_ptr(), frame.pixels.len());
-        for a in frame.pixels.iter_mut().skip(3).step_by(4) {
-            *a = 255;
-        }
-        Ok(())
+    // Only read from a completed buffer. The caller must have flushed all GDI
+    // writes and must not mutate this DIB while the slice is live.
+    pub unsafe fn pixels(&self) -> &[u8] {
+        std::slice::from_raw_parts(self.bits, self.len)
     }
 }
 impl Drop for Surface {

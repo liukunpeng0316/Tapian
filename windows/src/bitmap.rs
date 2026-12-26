@@ -4,16 +4,16 @@ use std::ptr::{self, null_mut};
 use std::thread;
 use std::time::Duration;
 
+use crate::render::Surface;
 use snapcore::{snap_crop, PixelRect};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{
     GetLastError, GlobalFree, SetLastError, HGLOBAL, HWND, POINT,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-    GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject, StretchDIBits, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, SRCCOPY,
+    BitBlt, GdiFlush, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC,
+    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HBITMAP, HDC,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
 };
 use windows_sys::Win32::Graphics::Gdi::{GetObjectW, BITMAP};
 use windows_sys::Win32::System::DataExchange::{
@@ -35,7 +35,7 @@ pub struct Frame {
     pub pixels: Vec<u8>, // Opaque BGRA, tightly packed from the top row.
 }
 
-fn frame_size(width: i32, height: i32) -> Option<usize> {
+pub(crate) fn frame_size(width: i32, height: i32) -> Option<usize> {
     if width <= 0 || height <= 0 {
         return None;
     }
@@ -74,9 +74,10 @@ fn win_error(action: &str) -> String {
     }
 }
 
-impl Frame {
-    pub fn crop(&self, rect: PixelRect) -> Result<Frame, String> {
-        if frame_size(self.width, self.height) != Some(self.pixels.len())
+impl Surface {
+    // The DIB is top-down and DWORD-aligned. Export only the selected rows.
+    fn validate_crop(&self, rect: PixelRect) -> Result<(), String> {
+        if frame_size(self.width, self.height) != Some(self.len)
             || rect.width == 0
             || rect.height == 0
             || rect.width > self.width as u32
@@ -86,6 +87,11 @@ impl Frame {
         {
             return Err("截图选区无效".into());
         }
+        Ok(())
+    }
+
+    pub fn crop(&self, rect: PixelRect) -> Result<Frame, String> {
+        self.validate_crop(rect)?;
         let x = self
             .x
             .checked_add(rect.x as i32)
@@ -96,21 +102,34 @@ impl Frame {
             .ok_or("截图坐标超出范围")?;
         let width = rect.width as i32;
         let height = rect.height as i32;
-        let mut pixels = pixel_buffer(width, height)?;
+        let len = frame_size(width, height).ok_or("图像尺寸无效")?;
+        let mut pixels = Vec::<u8>::new();
+        pixels
+            .try_reserve_exact(len)
+            .map_err(|_| "没有足够内存存放截图")?;
+        if unsafe { GdiFlush() } == 0 {
+            return Err("绘制标注失败，请重试。".into());
+        }
         let copied = unsafe {
             snap_crop(
-                self.pixels.as_ptr(),
-                self.pixels.len(),
+                self.pixels().as_ptr(),
+                self.pixels().len(),
                 self.width as usize * 4,
                 self.width as u32,
                 self.height as u32,
                 rect,
                 pixels.as_mut_ptr(),
-                pixels.len(),
+                len,
             )
         };
         if !copied {
             return Err("裁剪截图失败".into());
+        }
+        // snap_crop wrote every byte on success. BI_RGB does not specify
+        // alpha, so normalize it once, only on pixels that leave the overlay.
+        unsafe { pixels.set_len(len) };
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
         }
         Ok(Frame {
             x,
@@ -120,7 +139,9 @@ impl Frame {
             pixels,
         })
     }
+}
 
+impl Frame {
     pub unsafe fn paint(&self, dc: HDC, x: i32, y: i32, width: i32, height: i32) {
         if width <= 0
             || height <= 0
@@ -145,54 +166,42 @@ impl Frame {
             SRCCOPY,
         );
     }
-
-    fn clipboard_size(&self) -> Option<usize> {
-        let pixel_count = frame_size(self.width, self.height)?;
-        if self.pixels.len() != pixel_count {
-            return None;
-        }
-        size_of::<BITMAPINFOHEADER>().checked_add(pixel_count)
+}
+impl Surface {
+    fn clipboard_size(&self, rect: PixelRect) -> Option<usize> {
+        self.validate_crop(rect).ok()?;
+        let size = frame_size(rect.width as i32, rect.height as i32)?;
+        size_of::<BITMAPINFOHEADER>().checked_add(size)
     }
 
-    fn write_clipboard_dib(&self, destination: &mut [u8]) -> Result<(), String> {
-        if self.clipboard_size() != Some(destination.len()) {
+    fn write_clipboard_dib(&self, rect: PixelRect, destination: &mut [u8]) -> Result<(), String> {
+        if self.clipboard_size(rect) != Some(destination.len()) {
             return Err("剪贴板图像尺寸无效".into());
         }
-        // CF_DIB starts with BITMAPINFOHEADER (no BITMAPFILEHEADER). A positive
-        // height and bottom-up rows also work with older Windows applications.
+        if unsafe { GdiFlush() } == 0 {
+            return Err("绘制标注失败，请重试。".into());
+        }
+        // Write directly into CF_DIB in bottom-up order. No intermediate crop.
         let (header, rows) = destination.split_at_mut(size_of::<BITMAPINFOHEADER>());
-        let info = bitmap_info(self.width, self.height);
+        let info = bitmap_info(rect.width as i32, rect.height as i32);
         unsafe { ptr::write_unaligned(header.as_mut_ptr().cast(), info.bmiHeader) };
         let stride = self.width as usize * 4;
-        for (target, source) in rows
-            .chunks_exact_mut(stride)
-            .zip(self.pixels.rchunks_exact(stride))
-        {
-            target.copy_from_slice(source);
+        let source = unsafe { self.pixels() };
+        let row = rect.width as usize * 4;
+        for (offset, target) in rows.rchunks_exact_mut(row).enumerate() {
+            let start = (offset + rect.y as usize) * stride + rect.x as usize * 4;
+            for (dst, src) in target
+                .chunks_exact_mut(4)
+                .zip(source[start..start + row].chunks_exact(4))
+            {
+                dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+            }
         }
         Ok(())
     }
 }
 
-struct CaptureSurface {
-    memory: HDC,
-    bitmap: HBITMAP,
-}
-
-impl Drop for CaptureSurface {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.memory.is_null() {
-                DeleteDC(self.memory);
-            }
-            if !self.bitmap.is_null() {
-                DeleteObject(self.bitmap);
-            }
-        }
-    }
-}
-
-pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
+pub unsafe fn capture_at_cursor() -> Result<Surface, String> {
     let mut cursor: POINT = zeroed();
     if GetCursorPos(&mut cursor) == 0 {
         return Err(win_error("无法读取鼠标位置"));
@@ -212,11 +221,11 @@ pub unsafe fn capture_at_cursor() -> Result<Frame, String> {
     result
 }
 
-// Both real captures and the isolated synthetic test exercise BitBlt and GetDIBits.
+// Keep the capture in its top-down DIB. The same bits back picking, painting and export.
 pub unsafe fn capture_dc(
     screen: HDC,
     bounds: windows_sys::Win32::Foundation::RECT,
-) -> Result<Frame, String> {
+) -> Result<Surface, String> {
     let width = bounds
         .right
         .checked_sub(bounds.left)
@@ -225,25 +234,9 @@ pub unsafe fn capture_dc(
         .bottom
         .checked_sub(bounds.top)
         .ok_or("显示器高度无效")?;
-    let mut pixels = pixel_buffer(width, height)?;
-    let mut surface = CaptureSurface {
-        memory: null_mut(),
-        bitmap: null_mut(),
-    };
-    surface.memory = CreateCompatibleDC(screen);
-    if surface.memory.is_null() {
-        return Err(win_error("无法分配绘图设备"));
-    }
-    surface.bitmap = CreateCompatibleBitmap(screen, width, height);
-    if surface.bitmap.is_null() {
-        return Err(win_error("无法分配桌面位图"));
-    }
-    let previous = SelectObject(surface.memory, surface.bitmap);
-    if previous.is_null() {
-        return Err(win_error("无法选择桌面位图"));
-    }
+    let mut surface = Surface::blank(width, height)?;
     if BitBlt(
-        surface.memory,
+        surface.dc,
         0,
         0,
         width,
@@ -253,37 +246,13 @@ pub unsafe fn capture_dc(
         bounds.top,
         SRCCOPY | CAPTUREBLT,
     ) == 0
+        || GdiFlush() == 0
     {
         return Err(win_error("无法截取桌面"));
     }
-    // GetDIBits requires that the bitmap is no longer selected into a DC.
-    if SelectObject(surface.memory, previous).is_null() {
-        return Err(win_error("无法解除桌面位图绑定"));
-    }
-    let mut dib = bitmap_info(width, -height);
-    if GetDIBits(
-        screen,
-        surface.bitmap,
-        0,
-        height as u32,
-        pixels.as_mut_ptr().cast(),
-        &mut dib,
-        DIB_RGB_COLORS,
-    ) != height
-    {
-        return Err(win_error("无法读取桌面像素"));
-    }
-    // BI_RGB leaves the fourth channel unspecified; clipboard consumers may use it.
-    for alpha in pixels[3..].iter_mut().step_by(4) {
-        *alpha = 255;
-    }
-    Ok(Frame {
-        x: bounds.left,
-        y: bounds.top,
-        width,
-        height,
-        pixels,
-    })
+    surface.x = bounds.left;
+    surface.y = bounds.top;
+    Ok(surface)
 }
 
 struct ClipboardMemory(HGLOBAL);
@@ -298,11 +267,15 @@ impl Drop for ClipboardMemory {
     }
 }
 
-pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String> {
+pub unsafe fn copy_to_clipboard(
+    owner: HWND,
+    frame: &Surface,
+    rect: PixelRect,
+) -> Result<(), String> {
     if owner.is_null() {
         return Err("缺少剪贴板所属窗口".into());
     }
-    let size = frame.clipboard_size().ok_or("剪贴板图像尺寸无效")?;
+    let size = frame.clipboard_size(rect).ok_or("剪贴板图像尺寸无效")?;
     let memory = ClipboardMemory(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size));
     if memory.0.is_null() {
         return Err(win_error("无法分配剪贴板内存"));
@@ -311,7 +284,8 @@ pub unsafe fn copy_to_clipboard(owner: HWND, frame: &Frame) -> Result<(), String
     if pointer.is_null() {
         return Err(win_error("无法锁定剪贴板内存"));
     }
-    let written = frame.write_clipboard_dib(std::slice::from_raw_parts_mut(pointer.cast(), size));
+    let written =
+        frame.write_clipboard_dib(rect, std::slice::from_raw_parts_mut(pointer.cast(), size));
     SetLastError(0);
     if GlobalUnlock(memory.0) == 0 && GetLastError() != 0 {
         return Err(win_error("无法解锁剪贴板内存"));
@@ -408,9 +382,15 @@ pub unsafe fn from_clipboard(owner: HWND) -> Result<Frame, String> {
             if data.is_null() {
                 Err("无法读取剪贴板图片。".into())
             } else {
-                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), GlobalSize(png)).to_vec();
+                let len = GlobalSize(png);
+                let mut bytes = Vec::new();
+                let reserve = bytes.try_reserve_exact(len);
+                if reserve.is_ok() {
+                    bytes.extend_from_slice(std::slice::from_raw_parts(data.cast::<u8>(), len));
+                }
                 GlobalUnlock(png);
                 CloseClipboard();
+                reserve.map_err(|_| "没有足够内存读取剪贴板图片。")?;
                 return decode_png(&bytes).map_err(|_| "无法打开剪贴板里的 PNG 图片。".into());
             }
         }
@@ -462,11 +442,21 @@ pub fn decode_png(bytes: &[u8]) -> Result<Frame, Box<dyn std::error::Error>> {
     if u64::from(w) * u64::from(h) > 64 * 1024 * 1024 {
         return Err("图片过大".into());
     }
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("无效图片")?];
+    let size = reader.output_buffer_size().ok_or("无效图片")?;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size.max(w as usize * h as usize * 4))?;
+    buf.resize(size, 0);
     let info = reader.next_frame(&mut buf)?;
-    let mut pixels = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-    for sample in buf[..info.buffer_size()].chunks_exact(info.color_type.samples()) {
-        let (r, g, b, a) = match *sample {
+    // Expand backwards inside the decoder's allocation. For RGBA the source
+    // and destination coincide. For shorter samples unread bytes precede us.
+    let samples = info.color_type.samples();
+    let count = info.width as usize * info.height as usize;
+    if info.buffer_size() != count * samples || count * 4 > buf.capacity() {
+        return Err("无效图片".into());
+    }
+    buf.resize(count * 4, 0);
+    for i in (0..count).rev() {
+        let (r, g, b, a) = match buf[i * samples..][..samples] {
             [v] => (v, v, v, 255),
             [v, a] => (v, v, v, a),
             [r, g, b] => (r, g, b, 255),
@@ -474,8 +464,14 @@ pub fn decode_png(bytes: &[u8]) -> Result<Frame, Box<dyn std::error::Error>> {
             _ => return Err("无效图片".into()),
         };
         let white = |v: u8| 255 - ((255 - v as u32) * a as u32 / 255) as u8;
-        pixels.extend_from_slice(&[white(b), white(g), white(r), 255]);
+        let pixel = if a == 255 {
+            [b, g, r, 255]
+        } else {
+            [white(b), white(g), white(r), 255]
+        };
+        buf[4 * i..4 * i + 4].copy_from_slice(&pixel);
     }
+    let pixels = buf;
     Ok(Frame {
         x: 0,
         y: 0,
@@ -548,6 +544,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bad_dimensions_and_partial_frames_are_rejected() {
+        unsafe {
+            for (w, h) in [
+                (1, i32::MIN),
+                (-1, 1),
+                (0, 99),
+                (i32::MAX, 2),
+                (65536, 65536),
+            ] {
+                assert!(Surface::blank(w, h).is_err());
+            }
+            let invalid = Frame {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                pixels: vec![0; 8],
+            };
+            assert!(Surface::new(&invalid).is_err());
+            let surface = Surface::blank(5, 5).unwrap();
+            assert!(surface
+                .clipboard_size(PixelRect {
+                    x: 4,
+                    y: 1,
+                    width: 2,
+                    height: 1
+                })
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn png_expansion_preserves_grayscale_and_alpha_rounding() {
+        use png::ColorType::*;
+        for (kind, data, expected) in [
+            (Grayscale, vec![4, 91], vec![4, 4, 4, 255, 91, 91, 91, 255]),
+            (
+                GrayscaleAlpha,
+                vec![15, 0, 19, 255],
+                vec![255, 255, 255, 255, 19, 19, 19, 255],
+            ),
+            (
+                Rgb,
+                vec![12, 34, 56, 78, 90, 123],
+                vec![56, 34, 12, 255, 123, 90, 78, 255],
+            ),
+            (
+                Rgba,
+                vec![10, 25, 85, 128, 5, 6, 7, 255],
+                vec![170, 140, 133, 255, 7, 6, 5, 255],
+            ),
+        ] {
+            let mut bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut bytes, 2, 1);
+            encoder.set_color(kind);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&data)
+                .unwrap();
+            assert_eq!(decode_png(&bytes).unwrap().pixels, expected);
+        }
+    }
+
+    #[test]
     fn png_round_trip_and_failed_replacement_preserve_original() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("拓片.png");
@@ -583,6 +644,7 @@ mod tests {
             height: 2,
             pixels,
         };
+        let frame = unsafe { Surface::new(&frame) }.unwrap();
         let crop = frame
             .crop(PixelRect {
                 x: 1,
@@ -593,8 +655,14 @@ mod tests {
             .unwrap();
         assert_eq!((crop.x, crop.y), (-1919, -20));
         assert_eq!(&crop.pixels[..8], &[4, 5, 6, 255, 7, 8, 9, 255]);
-        let mut dib = vec![0; crop.clipboard_size().unwrap()];
-        crop.write_clipboard_dib(&mut dib).unwrap();
+        let rect = PixelRect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 2,
+        };
+        let mut dib = vec![0; frame.clipboard_size(rect).unwrap()];
+        frame.write_clipboard_dib(rect, &mut dib).unwrap();
         let header: BITMAPINFOHEADER = unsafe { ptr::read_unaligned(dib.as_ptr().cast()) };
         assert_eq!(
             (

@@ -45,8 +45,8 @@ impl Job {
     pub fn start(frame: Frame, kind: Kind) -> Result<Self, String> {
         Self::spawn(kind, move |stop| match kind {
             Kind::Qr => decode_qr(&frame, stop).map(Output::Copy),
-            Kind::Ocr => ocr(&frame, stop, false).map(Output::Copy),
-            Kind::Translate => ocr(&frame, stop, true).map(Output::Preview),
+            Kind::Ocr => ocr(frame, stop, false).map(Output::Copy),
+            Kind::Translate => ocr(frame, stop, true).map(Output::Preview),
             Kind::Request => unreachable!(),
         })
     }
@@ -69,6 +69,9 @@ impl Job {
         let stop = cancel.clone();
         std::thread::Builder::new()
             .spawn(move || {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
                 let value = task(&stop);
                 if !stop.load(Ordering::Relaxed) {
                     let _ = tx.send(value);
@@ -84,7 +87,9 @@ impl Job {
 }
 
 fn grayscale(frame: &Frame, stop: &AtomicBool) -> Result<Vec<u8>, String> {
-    let mut gray = Vec::with_capacity(frame.pixels.len() / 4);
+    let mut gray = Vec::new();
+    gray.try_reserve_exact(frame.pixels.len() / 4)
+        .map_err(|_| "没有足够内存进行识别，请缩小选区。")?;
     for row in frame.pixels.chunks_exact(frame.width as usize * 4) {
         if stop.load(Ordering::Relaxed) {
             return Err("已取消".into());
@@ -104,6 +109,9 @@ fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
         return Err("请缩小二维码选区后重试。".into());
     }
     let gray = grayscale(frame, stop)?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
     let mut decoder = quircs::Quirc::default();
     let mut texts = Vec::new();
     for code in decoder.identify(w, h, &gray).flatten() {
@@ -125,7 +133,7 @@ fn decode_qr(frame: &Frame, stop: &AtomicBool) -> Result<String, String> {
     }
 }
 
-fn ocr(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
+fn ocr(frame: Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|_| "无法启动 Windows 文字识别。")?;
     let result = read_text(frame, stop, english);
     unsafe {
@@ -134,7 +142,7 @@ fn ocr(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, String
     result
 }
 
-fn read_text(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
+fn read_text(frame: Frame, stop: &AtomicBool, english: bool) -> Result<String, String> {
     let languages = [
         "zh-Hans-CN",
         "zh-Hans",
@@ -155,12 +163,9 @@ fn read_text(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, 
             if frame.pixels.len() / 4 > 16_000_000 {
                 return Err("选区过大，请缩小英文文字区域。".into());
             }
-            return crate::translate::read_english(
-                frame.width,
-                frame.height,
-                grayscale(frame, stop)?,
-                stop,
-            );
+            let gray = grayscale(&frame, stop)?;
+            drop(frame.pixels);
+            return crate::translate::read_english(frame.width, frame.height, gray, stop);
         };
         engine
     } else {
@@ -177,7 +182,14 @@ fn read_text(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, 
     if frame.width.max(frame.height) > max {
         return Err(format!("系统文字识别单边最多支持 {max} 像素，请缩小选区。"));
     }
+    if stop.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
     let buffer = CryptographicBuffer::CreateFromByteArray(&frame.pixels).map_err(map_err)?;
+    drop(frame.pixels);
+    if stop.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
     let image = SoftwareBitmap::CreateCopyFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
@@ -185,6 +197,10 @@ fn read_text(frame: &Frame, stop: &AtomicBool, english: bool) -> Result<String, 
         frame.height,
     )
     .map_err(map_err)?;
+    drop(buffer);
+    if stop.load(Ordering::Relaxed) {
+        return Err("已取消".into());
+    }
     let task = engine.RecognizeAsync(&image).map_err(map_err)?;
     while task.Status().map_err(map_err)?.0 == 0 {
         if stop.load(Ordering::Relaxed) {
@@ -245,7 +261,8 @@ mod tests {
     #[ignore = "requires Windows Simplified Chinese OCR language pack"]
     fn mixed_ocr() {
         let f = crate::bitmap::decode_png(include_bytes!("../tests/pattern.png")).unwrap();
-        let f = f
+        let f = unsafe { crate::render::Surface::new(&f) }
+            .unwrap()
             .crop(snapcore::PixelRect {
                 x: 0,
                 y: 0,
@@ -253,7 +270,7 @@ mod tests {
                 height: 180,
             })
             .unwrap();
-        let value = ocr(&f, &AtomicBool::new(false), false).unwrap();
+        let value = ocr(f, &AtomicBool::new(false), false).unwrap();
         println!("{value}");
         assert!(value.contains("中文") && value.contains("Tapian") && value.contains("2026"));
     }

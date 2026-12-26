@@ -1,10 +1,15 @@
 use super::*;
-use crate::render::{fill, font, line, rgb, text, Surface};
+use crate::render::{font, line, rgb, text, Surface};
+
+// Each block bounds 32 *segments*, including both end points. Adjacent
+// blocks share a point, so a long jump across the dirty area is never lost.
+const PEN_BLOCK: usize = 32;
 
 #[derive(Clone)]
 pub(super) struct Mark {
     pub tool: Action,
     pub points: Vec<Point>,
+    pen_bounds: Vec<Area>,
     pub clip: Area,
     pub color: COLORREF,
     pub value: String,
@@ -16,6 +21,7 @@ impl Mark {
         Self {
             tool: view.tool,
             points: vec![p],
+            pen_bounds: Vec::new(),
             clip: view.selection,
             color: view.ink,
             value,
@@ -46,18 +52,25 @@ impl Mark {
         }
         self.points.push(p);
         if self.tool == Action::Pen {
-            Area {
+            let segment = Area {
                 left: p.x.min(last.x),
                 top: p.y.min(last.y),
                 right: p.x.max(last.x) + 1,
                 bottom: p.y.max(last.y) + 1,
             }
-            .grow(self.px(4))
+            .grow(self.px(4));
+            let index = (self.points.len() - 2) / PEN_BLOCK;
+            if let Some(bounds) = self.pen_bounds.get_mut(index) {
+                *bounds = bounds.union(segment);
+            } else {
+                self.pen_bounds.push(segment);
+            }
+            segment
         } else {
             self.rect().union(old).grow(self.px(18))
         }
     }
-    unsafe fn draw(&self, dc: HDC, source: &Frame, dirty: Area) {
+    unsafe fn draw(&self, dc: HDC, source: &Surface, dirty: Area) -> bool {
         use Action::*;
         let p = self.points[0];
         let q = *self.points.last().unwrap();
@@ -69,36 +82,51 @@ impl Mark {
             _ => r.grow(self.px(18)),
         };
         if damage.intersection(dirty).empty() {
-            return;
+            return true;
         }
         let saved = SaveDC(dc);
+        if saved == 0 {
+            return false;
+        }
         let clip = self.clip;
-        IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        if IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) == 0 {
+            RestoreDC(dc, saved);
+            return false;
+        }
+        let mut ok = true;
         match self.tool {
-            Redact => fill(dc, r.rect(), c),
+            Redact => {
+                ok = SetDCBrushColor(dc, c) != CLR_INVALID
+                    && FillRect(dc, &r.rect(), GetStockObject(DC_BRUSH)) != 0;
+            }
             Mosaic => {
                 let step = self.px(13);
                 let region = r.intersection(clip);
-                for y in (region.top..region.bottom).step_by(step as usize) {
-                    for x in (region.left..region.right).step_by(step as usize) {
-                        let tile = Area::new(x, y, step, step).intersection(region);
-                        if tile.intersection(dirty).empty() {
-                            continue;
-                        }
-                        let mut sums = [0u32; 3];
-                        for row in tile.top..tile.bottom {
-                            let start = (row * source.width + tile.left) as usize * 4;
-                            for sample in source.pixels[start..start + tile.width() as usize * 4]
-                                .chunks_exact(4)
-                            {
-                                for k in 0..3 {
-                                    sums[k] += sample[k] as u32;
+                let visible = region.intersection(dirty);
+                // Keep the grid anchored to the mark, not to the paint rectangle.
+                let start_x = region.left + (visible.left - region.left) / step * step;
+                let start_y = region.top + (visible.top - region.top) / step * step;
+                if !visible.empty() && RectVisible(dc, &visible.rect()) != 0 {
+                    let pixels = source.pixels();
+                    for y in (start_y..visible.bottom).step_by(step as usize) {
+                        for x in (start_x..visible.right).step_by(step as usize) {
+                            let tile = Area::new(x, y, step, step).intersection(region);
+                            let mut sums = [0u32; 3];
+                            for row in tile.top..tile.bottom {
+                                let start = (row * source.width + tile.left) as usize * 4;
+                                for sample in
+                                    pixels[start..start + tile.width() as usize * 4].chunks_exact(4)
+                                {
+                                    for k in 0..3 {
+                                        sums[k] += sample[k] as u32;
+                                    }
                                 }
                             }
+                            let [b, g, r] =
+                                sums.map(|sum| (sum / (tile.width() * tile.height()) as u32) as u8);
+                            ok &= SetDCBrushColor(dc, rgb(r, g, b)) != CLR_INVALID
+                                && FillRect(dc, &tile.rect(), GetStockObject(DC_BRUSH)) != 0;
                         }
-                        let [b, g, r] =
-                            sums.map(|sum| (sum / (tile.width() * tile.height()) as u32) as u8);
-                        fill(dc, tile.rect(), rgb(r, g, b));
                     }
                 }
             }
@@ -135,12 +163,21 @@ impl Mark {
             Pen => {
                 let pen = CreatePen(PS_SOLID, width, c);
                 let before = SelectObject(dc, pen);
-                MoveToEx(dc, p.x, p.y, null_mut());
                 if self.points.len() == 1 {
+                    MoveToEx(dc, p.x, p.y, null_mut());
                     LineTo(dc, p.x + 1, p.y);
                 }
-                for pt in &self.points[1..] {
-                    LineTo(dc, pt.x, pt.y);
+                for (index, bounds) in self.pen_bounds.iter().enumerate() {
+                    if bounds.intersection(dirty).empty() || RectVisible(dc, &bounds.rect()) == 0 {
+                        continue;
+                    }
+                    let start = index * PEN_BLOCK;
+                    let first = self.points[start];
+                    MoveToEx(dc, first.x, first.y, null_mut());
+                    for pt in &self.points[start + 1..self.points.len().min(start + 1 + PEN_BLOCK)]
+                    {
+                        LineTo(dc, pt.x, pt.y);
+                    }
                 }
                 SelectObject(dc, before);
                 DeleteObject(pen);
@@ -176,7 +213,7 @@ impl Mark {
             }
             _ => {}
         }
-        RestoreDC(dc, saved);
+        RestoreDC(dc, saved) != 0 && ok
     }
 }
 
@@ -202,39 +239,63 @@ impl Overlay {
             return None;
         }
         let i = (p.y * self.frame.width + p.x) as usize * 4;
-        let b = &self.frame.pixels[i..];
+        let b = &unsafe { self.frame.pixels() }[i..];
         Some(rgb(b[2], b[1], b[0]))
     }
-    pub(super) unsafe fn draw_marks(&self, dc: HDC, dirty: Area) {
+    pub(super) unsafe fn draw_marks(&self, dc: HDC, dirty: Area) -> bool {
         if self.marks.is_empty() {
-            return;
+            return true;
         }
         let saved = SaveDC(dc);
+        if saved == 0 {
+            return false;
+        }
         let r = self.selection;
-        IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
+        let mut ok = IntersectClipRect(dc, r.left, r.top, r.right, r.bottom) != 0;
         // Never sample original pixels back onto an opaque redaction.
         for mosaic in [true, false] {
             for mark in &self.marks {
                 if (mark.tool == Action::Mosaic) == mosaic {
-                    mark.draw(dc, &self.frame, dirty);
+                    ok = ok && mark.draw(dc, &self.frame, dirty);
                 }
             }
         }
-        RestoreDC(dc, saved);
+        RestoreDC(dc, saved) != 0 && ok
     }
     pub(super) unsafe fn export(&self) -> Result<Frame, String> {
-        let mut frame = self.frame.crop(self.crop_rect())?;
-        if !self.marks.is_empty() {
-            let canvas = Surface::new(&frame)?;
-            SetViewportOrgEx(
-                canvas.dc,
-                -self.selection.left,
-                -self.selection.top,
-                null_mut(),
-            );
-            self.draw_marks(canvas.dc, self.selection);
-            canvas.commit(&mut frame)?;
+        self.with_export(Surface::crop)
+    }
+
+    pub(super) unsafe fn with_export<T>(
+        &self,
+        finish: impl FnOnce(&Surface, PixelRect) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let crop = self.crop_rect();
+        if self.marks.is_empty() {
+            return finish(&self.frame, crop);
         }
-        Ok(frame)
+        let r = self.selection;
+        let mut canvas = Surface::blank(r.width(), r.height())?;
+        canvas.x = self.frame.x.checked_add(r.left).ok_or("选区坐标无效")?;
+        canvas.y = self.frame.y.checked_add(r.top).ok_or("选区坐标无效")?;
+        if BitBlt(
+            canvas.dc,
+            0,
+            0,
+            r.width(),
+            r.height(),
+            self.frame.dc,
+            r.left,
+            r.top,
+            SRCCOPY,
+        ) == 0
+            || SetViewportOrgEx(canvas.dc, -r.left, -r.top, null_mut()) == 0
+        {
+            return Err("无法创建标注图像".into());
+        }
+        if !self.draw_marks(canvas.dc, r) {
+            return Err("绘制标注失败，请重试。".into());
+        }
+        finish(&canvas, PixelRect { x: 0, y: 0, ..crop })
     }
 }

@@ -56,6 +56,20 @@ struct Area {
 }
 
 impl Area {
+    fn handles(self) -> [(i32, i32); 8] {
+        let mid_x = (self.left + self.right) / 2;
+        let mid_y = (self.top + self.bottom) / 2;
+        [
+            (self.left, self.top),
+            (mid_x, self.top),
+            (self.right - 1, self.top),
+            (self.left, mid_y),
+            (self.right - 1, mid_y),
+            (self.left, self.bottom - 1),
+            (mid_x, self.bottom - 1),
+            (self.right - 1, self.bottom - 1),
+        ]
+    }
     fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
         Self {
             left: x,
@@ -217,7 +231,7 @@ impl Drag {
 
 struct Overlay {
     owner: HWND,
-    frame: Frame,
+    frame: crate::render::Surface,
     selection: Area,
     drag: Option<Drag>,
     dpi: i32,
@@ -255,7 +269,7 @@ impl Drop for Overlay {
 impl Overlay {
     unsafe fn new(
         owner: HWND,
-        frame: Frame,
+        frame: crate::render::Surface,
         windows: Vec<RECT>,
         pos: POINT,
     ) -> Result<Self, String> {
@@ -396,6 +410,24 @@ impl Overlay {
         }
     }
 
+    unsafe fn invalidate_controls(&self, hwnd: HWND) {
+        let bar = self.strip();
+        if !bar.empty() {
+            InvalidateRect(hwnd, &bar.rect(), 0);
+        }
+        if let Some((hint, _)) = self.hint() {
+            InvalidateRect(hwnd, &hint.rect(), 0);
+        }
+    }
+
+    unsafe fn invalidate_handles(&self, hwnd: HWND) {
+        if !self.selection.empty() {
+            for (x, y) in self.selection.handles() {
+                InvalidateRect(hwnd, &Area::new(x, y, 1, 1).grow(self.px(5)).rect(), 0);
+            }
+        }
+    }
+
     fn crop_rect(&self) -> PixelRect {
         let r = self.selection;
         snap_selection(
@@ -422,12 +454,16 @@ impl Overlay {
         // Never expose the unshaded frame between restoring it and drawing the
         // marks, mask and controls. BeginPaint clips the final copy to the update region.
         let dc = self.buffer.dc;
-        if !clip.is_null() {
-            SelectClipRgn(dc, clip);
+        if !clip.is_null() && SelectClipRgn(dc, clip) == 0 {
+            return;
         }
-        IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom);
-        self.compose(dc, dirty);
+        let ok = IntersectClipRect(dc, dirty.left, dirty.top, dirty.right, dirty.bottom) != 0
+            && self.compose(dc, dirty);
         SelectClipRgn(dc, null_mut());
+        if !ok {
+            FillRect(target, &dirty.rect(), GetStockObject(BLACK_BRUSH));
+            return;
+        }
         BitBlt(
             target,
             dirty.left,
@@ -441,15 +477,29 @@ impl Overlay {
         );
     }
 
-    unsafe fn compose(&self, dc: HDC, dirty: Area) {
-        self.frame
-            .paint(dc, 0, 0, self.frame.width, self.frame.height);
+    unsafe fn compose(&self, dc: HDC, dirty: Area) -> bool {
+        if BitBlt(
+            dc,
+            dirty.left,
+            dirty.top,
+            dirty.width(),
+            dirty.height(),
+            self.frame.dc,
+            dirty.left,
+            dirty.top,
+            SRCCOPY,
+        ) == 0
+        {
+            return false;
+        }
         let r = self.selection;
         if self.picking {
             self.draw_bar(dc);
-            return;
+            return true;
         }
-        self.draw_marks(dc, dirty);
+        if !self.draw_marks(dc, dirty) {
+            return false;
+        }
         {
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
@@ -457,8 +507,9 @@ impl Overlay {
                 SourceConstantAlpha: 85,
                 AlphaFormat: 0,
             };
+            let mut ok = true;
             dirty.excluding(r, |band| {
-                AlphaBlend(
+                ok &= AlphaBlend(
                     dc,
                     band.left,
                     band.top,
@@ -470,8 +521,11 @@ impl Overlay {
                     1,
                     1,
                     blend,
-                );
+                ) != 0;
             });
+            if !ok {
+                return false;
+            }
         }
         if !r.empty() {
             let brush = GetStockObject(DC_BRUSH);
@@ -484,16 +538,7 @@ impl Overlay {
                 .drag
                 .map(|d| d.hit)
                 .unwrap_or_else(|| self.hit(self.mouse));
-            for (cx, cy) in [
-                (r.left, r.top),
-                ((r.left + r.right) / 2, r.top),
-                (r.right - 1, r.top),
-                (r.left, (r.top + r.bottom) / 2),
-                (r.right - 1, (r.top + r.bottom) / 2),
-                (r.left, r.bottom - 1),
-                ((r.left + r.right) / 2, r.bottom - 1),
-                (r.right - 1, r.bottom - 1),
-            ] {
+            for (cx, cy) in r.handles() {
                 let active = matches!(highlighted, Hit::Resize(_, _))
                     && self.hit(Point { x: cx, y: cy }) == highlighted;
                 let half = self.px(if active { 5 } else { 3 });
@@ -507,6 +552,7 @@ impl Overlay {
         } else {
             self.draw_bar(dc);
         }
+        true
     }
 }
 
@@ -537,9 +583,10 @@ pub unsafe fn show(owner: HWND) -> Result<(), String> {
             crate::bitmap::decode_png(&std::fs::read(path).map_err(|_| "无法读取测试图")?)
                 .map_err(|_| "测试图无效")?;
         let canvas = crate::render::Surface::new(&pattern)?;
+        drop(pattern);
         crate::bitmap::capture_dc(
             canvas.dc,
-            Area::new(0, 0, pattern.width, pattern.height).rect(),
+            Area::new(0, 0, canvas.width, canvas.height).rect(),
         )?
     } else {
         capture_at_cursor()?
@@ -716,6 +763,13 @@ unsafe fn perform(hwnd: HWND, action: Action) {
         return;
     }
     let state = &mut *ptr;
+    let controls_only = matches!(
+        action,
+        Adjust | Window | Rect | Arrow | Pen | Number | Redact | Mosaic | Text | Color | Ink(_)
+    );
+    if controls_only {
+        state.invalidate_controls(hwnd);
+    }
     state.palette = action == Color && !state.palette;
     state.hover = None;
     match action {
@@ -731,6 +785,18 @@ unsafe fn perform(hwnd: HWND, action: Action) {
                 state.redo.push(m);
             }
         }
+        Copy => {
+            if state.selection.empty() {
+                return;
+            }
+            match state.with_export(|image, rect| copy_to_clipboard(hwnd, image, rect)) {
+                Ok(()) => {
+                    DestroyWindow(hwnd);
+                    return;
+                }
+                Err(e) => warn(hwnd, &e),
+            }
+        }
         _ => {
             if state.selection.empty() {
                 return;
@@ -742,7 +808,6 @@ unsafe fn perform(hwnd: HWND, action: Action) {
             };
             let result = match action {
                 Pin => pin::show(owner, image).map(|_| true),
-                Copy => copy_to_clipboard(hwnd, &image).map(|_| true),
                 Save => {
                     let result = crate::bitmap::save_dialog(hwnd, image);
                     if IsWindow(hwnd) != 0 {
@@ -776,7 +841,11 @@ unsafe fn perform(hwnd: HWND, action: Action) {
             }
         }
     }
-    InvalidateRect(hwnd, null(), 0);
+    if controls_only {
+        (*ptr).invalidate_controls(hwnd);
+    } else {
+        InvalidateRect(hwnd, null(), 0);
+    }
 }
 
 unsafe fn poll_job(hwnd: HWND, ptr: *mut Overlay) {
@@ -882,6 +951,7 @@ unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
         if state.strip().contains(p) && !old.empty() {
             return;
         }
+        state.invalidate_controls(hwnd);
         state.palette = false;
         state.hover = None;
         if state.tool == Action::Window {
@@ -912,9 +982,22 @@ unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
             state.marks.push(Mark::new(state, p, value));
             if state.tool == Action::Number {
                 state.redo.clear();
-                InvalidateRect(hwnd, null(), 0);
+                let digits = state.marks.last().unwrap().value.len() as i32;
+                InvalidateRect(
+                    hwnd,
+                    &Area::new(p.x, p.y, 1, 1)
+                        .grow(state.px((5 * digits + 4).max(11)))
+                        .rect(),
+                    0,
+                );
+                state.invalidate_controls(hwnd);
                 return;
             }
+            InvalidateRect(
+                hwnd,
+                &Area::new(p.x, p.y, 1, 1).grow(state.px(18)).rect(),
+                0,
+            );
         }
     }
     state.drag = Some(Drag {
@@ -924,8 +1007,10 @@ unsafe fn pointer_down(hwnd: HWND, ptr: *mut Overlay, p: Point) {
     });
     if hit == Hit::Create {
         state.selection = Area::default();
+        InvalidateRect(hwnd, null(), 0);
+    } else if matches!(hit, Hit::Move | Hit::Resize(_, _)) {
+        state.invalidate_handles(hwnd);
     }
-    InvalidateRect(hwnd, null(), 0);
     SetCapture(hwnd);
 }
 
@@ -945,26 +1030,25 @@ unsafe fn pointer_move(hwnd: HWND, ptr: *mut Overlay, p: Point, release: bool) {
         return;
     }
     let previous = state.hit(state.mouse);
-    state.mouse = p;
     let Some(d) = state.drag else {
         let current = state.hit(p);
         if previous != current
             && (matches!(previous, Hit::Resize(_, _)) || matches!(current, Hit::Resize(_, _)))
         {
-            let box_ = state.selection;
-            let margin = state.px(6);
-            box_.grow(margin).excluding(box_.grow(-margin), |part| {
-                InvalidateRect(hwnd, &part.rect(), 0);
-            });
+            state.invalidate_handles(hwnd);
         }
         let hover = state.button(p);
         if hover != state.hover || state.picking {
+            state.invalidate_controls(hwnd);
             state.hover = hover;
-            InvalidateRect(hwnd, null(), 0);
+            state.mouse = p;
+            state.invalidate_controls(hwnd);
         }
+        state.mouse = p;
         state.cursor(p);
         return;
     };
+    state.mouse = p;
     let old = state.selection;
     let strip = state.strip();
     if d.hit == Hit::Draw {
@@ -979,12 +1063,21 @@ unsafe fn pointer_move(hwnd: HWND, ptr: *mut Overlay, p: Point, release: bool) {
     }
     if release {
         if d.hit == Hit::Create {
-            state.marks.clear();
-            state.redo.clear();
+            if state.selection.empty() {
+                state.selection = d.before;
+            } else {
+                state.marks.clear();
+                state.redo.clear();
+            }
         }
         if d.hit == Hit::Draw {
             if p == d.origin && state.tool != Action::Pen {
                 state.marks.pop();
+                InvalidateRect(
+                    hwnd,
+                    &Area::new(p.x, p.y, 1, 1).grow(state.px(18)).rect(),
+                    0,
+                );
             } else {
                 state.redo.clear();
             }
@@ -998,13 +1091,21 @@ unsafe fn pointer_move(hwnd: HWND, ptr: *mut Overlay, p: Point, release: bool) {
             Hit::Button(a) if state.button(p) == Some(a) => Some(a),
             _ => None,
         };
+        if action.is_none() {
+            if d.hit == Hit::Create {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                state.invalidate_controls(hwnd);
+                if matches!(d.hit, Hit::Move | Hit::Resize(_, _)) {
+                    state.invalidate_handles(hwnd);
+                }
+            }
+        }
         if GetCapture() == hwnd {
             ReleaseCapture();
         }
         if let Some(action) = action {
             perform(hwnd, action);
-        } else {
-            InvalidateRect(hwnd, null(), 0);
         }
     }
 }
@@ -1210,7 +1311,13 @@ mod tests {
             bottom: 0,
         };
         unsafe {
-            Overlay::new(null_mut(), pattern, vec![rect], POINT { x: -1050, y: -280 }).unwrap()
+            Overlay::new(
+                null_mut(),
+                crate::render::Surface::new(&pattern).unwrap(),
+                vec![rect],
+                POINT { x: -1050, y: -280 },
+            )
+            .unwrap()
         }
     }
     #[test]
@@ -1255,7 +1362,8 @@ mod tests {
     fn partial_paints_restore_the_mask_and_preserve_pixels_outside_the_update() {
         let mut view = example();
         unsafe {
-            let output = crate::render::Surface::new(&view.frame).unwrap();
+            let output =
+                crate::render::Surface::blank(view.frame.width, view.frame.height).unwrap();
             // Two bands with an unchanged gap inside their bounding rectangle.
             let clip = view.update_region;
             SetRectRgn(clip, 20, 280, 120, 340);
@@ -1378,6 +1486,61 @@ mod tests {
         assert_eq!(pixel(75, 95), [224, 144, 32, 255]);
         assert!(frame.pixels.iter().skip(3).step_by(4).all(|a| *a == 255));
     }
+    #[test]
+    fn incremental_marks_and_picker_match_full_repaint() {
+        let mut view = example();
+        view.selection = Area::new(18, 54, 1010, 465);
+        unsafe {
+            let output = crate::render::Surface::blank(1100, 700).unwrap();
+            let expected = crate::render::Surface::blank(1100, 700).unwrap();
+            for scale in [96, 120, 144, 192, 240] {
+                view.dpi = scale;
+                view.marks.clear();
+                view.picking = false;
+                for (tool, x, y) in [(Action::Redact, 514, 410), (Action::Mosaic, 982, 452)] {
+                    view.tool = tool;
+                    let mut mark = Mark::new(&view, Point { x: 90, y: 140 }, String::new());
+                    mark.extend(Point { x, y });
+                    view.marks.push(mark);
+                }
+                view.tool = Action::Pen;
+                let first = Point { x: 67, y: 71 };
+                view.marks.push(Mark::new(&view, first, String::new()));
+                view.drag = Some(Drag {
+                    hit: Hit::Draw,
+                    origin: first,
+                    before: view.selection,
+                });
+                view.paint(output.dc, view.bounds().rect(), null_mut());
+                for i in 1i32..=384 {
+                    let p = Point {
+                        x: 68 + (i * 7 % 320 - 160).abs() * 5,
+                        y: 170 + (i * 11 % 610 - 305).abs(),
+                    };
+                    let dirty = view.marks.last_mut().unwrap().extend(p);
+                    view.paint(output.dc, dirty.rect(), null_mut());
+                }
+                view.paint(expected.dc, view.bounds().rect(), null_mut());
+                assert_ne!(GdiFlush(), 0);
+                assert!(output.pixels() == expected.pixels(), "pen {scale}");
+                view.drag = None;
+                view.picking = true;
+                view.mouse = Point { x: 880, y: 340 };
+                view.paint(output.dc, view.bounds().rect(), null_mut());
+                let a = view.hint().unwrap().0;
+                view.mouse = Point { x: 18, y: 365 };
+                let b = view.hint().unwrap().0;
+                assert!(a.intersection(b).empty());
+                for area in [a, b] {
+                    view.paint(output.dc, area.rect(), null_mut());
+                }
+                view.paint(expected.dc, view.bounds().rect(), null_mut());
+                assert_ne!(GdiFlush(), 0);
+                assert!(output.pixels() == expected.pixels(), "picker {scale}");
+            }
+        }
+    }
+
     #[test]
     fn reversed_drag_covers_both_screen_edges() {
         let drag = Drag {

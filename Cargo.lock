@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "tapian-windows"
-version = "0.1.1-preview.5"
+version = "0.1.1-preview.6"
 dependencies = [
  "png",
  "quircs",
