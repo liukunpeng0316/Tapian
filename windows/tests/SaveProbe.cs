@@ -127,9 +127,25 @@ partial class PortableProbe {
         Close(h);
     }
     static void MarkedSelection() { Selection(); Tool(7); Drag(55,310,130,420); }
+    static void ChangeDisplay(){
+        // Synthetic notification only. Never touch the actual display settings.
+        SendMessage(overlay,0x7e,(IntPtr)32,(IntPtr)Pos(800,600));
+    }
+    static void CancelStale(){
+        MarkedSelection();
+        SaveDialog();
+        var dialog=Window("#32770");
+        ChangeDisplay();
+        Send(dialog,0x111,2,0);
+        Wait(()=>!IsWindow(dialog),"cancel stale save");
+        Thread.Sleep(200);
+        Check(!IsWindow(overlay),"stale capture restored after display change");
+        Pass("discarded obsolete selection after save dialog cancellation");
+    }
     static void SaveTests(string mode,int samples) {
         bool baseline=mode=="baseline";
         File.WriteAllText(LocalFile("Tapian.update"),"false 0");
+        if(mode=="display"){Start();CancelStale();Quit();return;}
         if(mode=="measure"){ var pixels=Noise();Start();Measure(samples,pixels);Quit();Pass("4K RGB byte comparison");return; }
         Start();
         LongPin(baseline);
@@ -174,6 +190,23 @@ partial class PortableProbe {
         path=SaveAs("retry");
         Wait(()=>!IsWindow(overlay),"retry save");
         CheckSaved(path);
+        CancelStale();
+        MarkedSelection();
+        path=SaveAs("slow-display");
+        ChangeDisplay();
+        Wait(()=>!IsWindow(overlay),"committed write after display change");
+        CheckSaved(path);
+        MarkedSelection();
+        path=SaveAs("slow-stale-fail");
+        using(var locked=new FileStream(path,FileMode.CreateNew,FileAccess.Write,FileShare.Read)){
+            locked.WriteByte(42); locked.Flush();
+            ChangeDisplay();
+            var warning=Window("#32770");
+            Send(warning,0x111,1,0);
+            Wait(()=>!IsWindow(overlay),"discard obsolete selection on failed save");
+        }
+        Check(File.ReadAllBytes(path)[0]==42,"failure overwrote the original");
+        Pass("completed committed write and discarded obsolete capture after failure");
         MarkedSelection();
         path=SaveAs("slow-quit");
         Send(tray,0x10,0,0);

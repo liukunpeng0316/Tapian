@@ -770,7 +770,7 @@ unsafe fn perform(hwnd: HWND, action: Action) {
         action,
         Adjust | Window | Rect | Arrow | Pen | Number | Redact | Mosaic | Text | Color | Ink(_)
     );
-    if controls_only {
+    if controls_only || action == Save {
         state.invalidate_controls(hwnd);
     }
     state.palette = action == Color && !state.palette;
@@ -1187,7 +1187,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     match msg {
-        WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_DISPLAYCHANGE | WM_CLOSE
+        WM_DISPLAYCHANGE if (*ptr).saving.is_some() => {
+            (*ptr).saving.as_mut().unwrap().obsolete = true;
+            0
+        }
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_CLOSE
             if (*ptr).saving.is_some() =>
         {
             0
@@ -1546,6 +1550,44 @@ mod tests {
                 view.paint(expected.dc, view.bounds().rect(), null_mut());
                 assert_ne!(GdiFlush(), 0);
                 assert!(output.pixels() == expected.pixels(), "picker {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_mosaic_edges_keep_the_original_grid() {
+        let mut view = example();
+        view.selection = Area::new(4, 10, 950, 500);
+        view.tool = Action::Mosaic;
+        let mut mosaic = Mark::new(&view, Point { x: 5, y: 11 }, String::new());
+        mosaic.extend(Point { x: 949, y: 507 });
+        view.marks.push(mosaic);
+        unsafe {
+            let canvas = crate::render::Surface::blank(1100, 700).unwrap();
+            let expected = crate::render::Surface::blank(1100, 700).unwrap();
+            view.paint(expected.dc, view.bounds().rect(), null_mut());
+            let region = view.update_region;
+            for area in [
+                Area::new(11, 18, 22, 23),
+                Area::new(918, 478, 27, 21),
+                Area::new(476, 230, 9, 54),
+            ] {
+                let r = CreateRectRgn(area.left, area.top, area.right, area.bottom);
+                CombineRgn(region, region, r, RGN_OR);
+                DeleteObject(r);
+            }
+            SelectClipRgn(canvas.dc, region);
+            view.paint(canvas.dc, view.bounds().rect(), region);
+            SelectClipRgn(canvas.dc, null_mut());
+            assert_ne!(GdiFlush(), 0);
+            for (x, y, w, h) in [(11, 18, 22, 23), (918, 478, 27, 21), (476, 230, 9, 54)] {
+                for yy in y..y + h {
+                    let i = (yy * 1100 + x) * 4;
+                    assert_eq!(
+                        &canvas.pixels()[i..i + 4 * w],
+                        &expected.pixels()[i..i + 4 * w]
+                    );
+                }
             }
         }
     }

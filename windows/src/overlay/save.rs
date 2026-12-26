@@ -8,6 +8,7 @@ pub(super) const TIMER: usize = 2;
 pub(super) struct Save {
     worker: Option<JoinHandle<Result<(), String>>>,
     quit: bool,
+    pub(super) obsolete: bool,
 }
 
 // A normal tray exit must not terminate a writer between staging and replacement.
@@ -30,10 +31,23 @@ unsafe fn resume(hwnd: HWND, ptr: *mut Overlay, error: Option<String>) {
         warn(hwnd, &message);
     }
     if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+        // A modal dialog may have pumped a display change, even while a
+        // failure was being reported. Never resume a stale monitor crop.
+        if obsolete(ptr) {
+            DestroyWindow(hwnd);
+            return;
+        }
+        (*ptr).invalidate_controls(hwnd);
         (*ptr).saving = None;
         SetFocus(hwnd);
-        InvalidateRect(hwnd, null(), 0);
+        if GetWindowLongPtrW(hwnd, GWLP_USERDATA) == ptr as isize {
+            (*ptr).invalidate_controls(hwnd);
+        }
     }
+}
+
+unsafe fn obsolete(ptr: *mut Overlay) -> bool {
+    (*ptr).saving.as_ref().is_some_and(|s| s.obsolete)
 }
 
 pub(super) unsafe fn begin(hwnd: HWND, ptr: *mut Overlay) {
@@ -48,11 +62,14 @@ pub(super) unsafe fn begin(hwnd: HWND, ptr: *mut Overlay) {
         Ok(Some(path)) => path,
         other => return resume(hwnd, ptr, other.err()),
     };
+    if obsolete(ptr) {
+        return resume(hwnd, ptr, Some("显示器已变化，请重新截图后再保存。".into()));
+    }
     let image = match (*ptr).export() {
         Ok(image) => image,
         Err(e) => return resume(hwnd, ptr, Some(e)),
     };
-    if SetTimer(hwnd, TIMER, 40, None) == 0 {
+    if SetTimer(hwnd, TIMER, 16, None) == 0 {
         return resume(hwnd, ptr, Some("无法启动保存进度。".into()));
     }
     // No HWND or borrowed pixels cross threads. The handle belongs to this
@@ -62,7 +79,7 @@ pub(super) unsafe fn begin(hwnd: HWND, ptr: *mut Overlay) {
     }) {
         Ok(worker) => {
             (*ptr).saving.as_mut().unwrap().worker = Some(worker);
-            InvalidateRect(hwnd, null(), 0);
+            (*ptr).invalidate_controls(hwnd);
         }
         Err(e) => {
             KillTimer(hwnd, TIMER);

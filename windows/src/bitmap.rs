@@ -608,6 +608,27 @@ mod tests {
     }
 
     #[test]
+    fn long_unicode_path_roundtrip_and_failed_open() {
+        let root = tempfile::tempdir().unwrap();
+        let mut dir = root.path().canonicalize().unwrap();
+        for _ in 0..8 {
+            dir.push("截图-保存路径测试-012345678901234567890123456789");
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("原图.png");
+        assert!(path.as_os_str().len() > 260);
+        let pattern = include_bytes!("../tests/pattern.png");
+        let source = decode_png(pattern).unwrap();
+        save_png(&path, decode_png(pattern).unwrap()).unwrap();
+        assert_eq!(
+            decode_png(&std::fs::read(&path).unwrap()).unwrap().pixels,
+            source.pixels
+        );
+        assert!(save_png(&path.join("bad.png"), source).is_err());
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
+    #[test]
     fn png_round_trip_and_failed_replacement_preserve_original() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("拓片.png");

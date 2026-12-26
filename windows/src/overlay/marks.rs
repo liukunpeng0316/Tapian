@@ -89,7 +89,8 @@ impl Mark {
             return false;
         }
         let clip = self.clip;
-        if IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom) == 0 {
+        let clipping = IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        if clipping == 0 {
             RestoreDC(dc, saved);
             return false;
         }
@@ -106,26 +107,33 @@ impl Mark {
                 // Keep the grid anchored to the mark, not to the paint rectangle.
                 let start_x = region.left + (visible.left - region.left) / step * step;
                 let start_y = region.top + (visible.top - region.top) / step * step;
-                if !visible.empty() && RectVisible(dc, &visible.rect()) != 0 {
+                if !visible.empty()
+                    && clipping != NULLREGION
+                    && (clipping != COMPLEXREGION || RectVisible(dc, &visible.rect()) != 0)
+                {
                     let pixels = source.pixels();
                     for y in (start_y..visible.bottom).step_by(step as usize) {
-                        for x in (start_x..visible.right).step_by(step as usize) {
-                            let tile = Area::new(x, y, step, step).intersection(region);
-                            let mut sums = [0u32; 3];
-                            for row in tile.top..tile.bottom {
-                                let start = (row * source.width + tile.left) as usize * 4;
-                                for sample in
-                                    pixels[start..start + tile.width() as usize * 4].chunks_exact(4)
-                                {
-                                    for k in 0..3 {
-                                        sums[k] += sample[k] as u32;
-                                    }
-                                }
+                        // A few disjoint handle rectangles can have a full-screen
+                        // bounding box. Skip whole invisible rows and tile groups.
+                        let row = Area::new(start_x, y, visible.right - start_x, step);
+                        if clipping == COMPLEXREGION && RectVisible(dc, &row.rect()) == 0 {
+                            continue;
+                        }
+                        for group in (start_x..visible.right).step_by(step as usize * 16) {
+                            let block = Area::new(group, y, 16 * step, step).intersection(region);
+                            if clipping == COMPLEXREGION && RectVisible(dc, &block.rect()) == 0 {
+                                continue;
                             }
-                            let [b, g, r] =
-                                sums.map(|sum| (sum / (tile.width() * tile.height()) as u32) as u8);
-                            ok &= SetDCBrushColor(dc, rgb(r, g, b)) != CLR_INVALID
-                                && FillRect(dc, &tile.rect(), GetStockObject(DC_BRUSH)) != 0;
+                            for x in (group..block.right.min(visible.right)).step_by(step as usize)
+                            {
+                                let tile = Area::new(x, y, step, step).intersection(region);
+                                if clipping == COMPLEXREGION && RectVisible(dc, &tile.rect()) == 0 {
+                                    continue;
+                                }
+                                let color = tile_color(pixels, source.width, tile);
+                                ok &= SetDCBrushColor(dc, color) != CLR_INVALID
+                                    && FillRect(dc, &tile.rect(), GetStockObject(DC_BRUSH)) != 0;
+                            }
                         }
                     }
                 }
@@ -215,6 +223,20 @@ impl Mark {
         }
         RestoreDC(dc, saved) != 0 && ok
     }
+}
+
+fn tile_color(pixels: &[u8], width: i32, tile: Area) -> COLORREF {
+    let mut sums = [0u32; 3];
+    for row in tile.top..tile.bottom {
+        let start = (row * width + tile.left) as usize * 4;
+        for sample in pixels[start..start + tile.width() as usize * 4].chunks_exact(4) {
+            for k in 0..3 {
+                sums[k] += sample[k] as u32;
+            }
+        }
+    }
+    let [b, g, r] = sums.map(|sum| (sum / (tile.width() * tile.height()) as u32) as u8);
+    rgb(r, g, b)
 }
 
 pub(super) fn contrast(c: COLORREF) -> COLORREF {
