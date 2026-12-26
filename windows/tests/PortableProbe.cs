@@ -415,6 +415,8 @@ partial class PortableProbe {
                 TranslationTests(args[2],args.Length==5?args[4]:null);
 #elif UPDATE_PROBE
                 Updates(args[2]);
+#elif SAVE_PROBE
+                SaveTests(args[2],int.Parse(args[3]));
 #else
                 if(keysOnly)Keys();else Test();
 #endif
