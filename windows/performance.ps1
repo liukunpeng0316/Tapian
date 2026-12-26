@@ -6,7 +6,7 @@ param(
     [ValidateRange(0,20)][int]$Rounds=4,
     [ValidateRange(1,100)][int]$Cycles=5,
     [ValidateRange(0,10000)][int]$Stress=1000,
-    [ValidateSet('all','compare','stress','checks')][string]$Phase='all',
+    [ValidateSet('all','compare','stress','checks','copy')][string]$Phase='all',
     [string]$Output
 )
 $ErrorActionPreference='Stop'
@@ -53,11 +53,13 @@ if($Phase -in 'all','checks'){
         foreach($v in 'old','new'){Invoke-TapianSample checks $v 1920 $mode 1}
     }
 }
-if($Phase -in 'all','compare'){
+if($Phase -in 'all','compare','copy'){
+    $widths=if($Phase -eq 'copy'){1920}else{1920,3840}
+    $modes=if($Phase -eq 'copy'){'bench'}else{'paint','bench','hotkey'}
     for($i=1;$i -le $Rounds;$i++){
         $order=if($i%2){'old','new'}else{'new','old'}
-        foreach($width in 1920,3840){
-            foreach($mode in 'paint','bench','hotkey'){
+        foreach($width in $widths){
+            foreach($mode in $modes){
                 foreach($v in $order){Invoke-TapianSample "r$i" $v $width $mode $Cycles}
             }
         }

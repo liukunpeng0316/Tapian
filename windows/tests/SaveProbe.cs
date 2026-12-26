@@ -202,7 +202,12 @@ partial class PortableProbe {
             locked.WriteByte(42); locked.Flush();
             ChangeDisplay();
             var warning=Window("#32770");
-            Send(warning,0x111,1,0);
+            // MessageBox can be discoverable before its button is initialized.
+            Wait(()=>{
+                if(!IsWindow(warning))return true;
+                PostMessage(warning,0x10,Zero,Zero);
+                return false;
+            },"dismiss display-change failure warning");
             Wait(()=>!IsWindow(overlay),"discard obsolete selection on failed save");
         }
         Check(File.ReadAllBytes(path)[0]==42,"failure overwrote the original");

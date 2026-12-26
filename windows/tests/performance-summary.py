@@ -14,7 +14,9 @@ totals = defaultdict(lambda: defaultdict(list))
 memory = []
 pixels = defaultdict(set)
 counts = Counter()
-rounds = cfg['rounds'] if cfg['phase'] in ('all', 'compare') else 0
+rounds = cfg['rounds'] if cfg['phase'] in ('all', 'compare', 'copy') else 0
+widths = (1920,) if cfg['phase'] == 'copy' else (1920, 3840)
+modes = ('bench',) if cfg['phase'] == 'copy' else ('paint', 'bench', 'hotkey')
 stress = cfg['stress'] if cfg['phase'] in ('all', 'stress') else 0
 
 
@@ -65,15 +67,15 @@ def record(label, version, width, mode, expected):
 
 
 for i in range(1, rounds + 1):
-    for w in (1920, 3840):
-        for m in ('paint', 'bench', 'hotkey'):
+    for w in widths:
+        for m in modes:
             for v in ('old', 'new'):
                 record('r' + str(i), v, w, m, cfg['cycles'])
 if stress:
     for m in ('burst', 'stress'):
         for v in ('old', 'new'):
             record('long', v, 1920, m, stress)
-if rounds and (set(pixels) != {1920, 3840} or any(len(val) != 1 for val in pixels.values())):
+if rounds and (set(pixels) != set(widths) or any(len(val) != 1 for val in pixels.values())):
     raise ValueError(f'Pixel mismatch: {pixels}')
 if cfg['phase'] in ('all', 'checks'):
     checks = []
