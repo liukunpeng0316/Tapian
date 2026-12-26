@@ -505,7 +505,7 @@ pub fn save_png(
     Ok(())
 }
 
-pub unsafe fn save_dialog(hwnd: HWND, frame: Frame) -> Result<bool, String> {
+pub unsafe fn save_dialog(hwnd: HWND) -> Result<Option<std::path::PathBuf>, String> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut name = vec![0u16; 32768];
@@ -526,7 +526,7 @@ pub unsafe fn save_dialog(hwnd: HWND, frame: Frame) -> Result<bool, String> {
         | OFN_DONTADDTORECENT;
     if GetSaveFileNameW(&mut dialog) == 0 {
         return if CommDlgExtendedError() == 0 {
-            Ok(false)
+            Ok(None)
         } else {
             Err("无法打开保存窗口。".into())
         };
@@ -539,8 +539,7 @@ pub unsafe fn save_dialog(hwnd: HWND, frame: Frame) -> Result<bool, String> {
     {
         return Err("请使用 .png 后缀。".into());
     }
-    save_png(&path, frame).map_err(|e| format!("保存 PNG 失败：{e}"))?;
-    Ok(true)
+    Ok(Some(path))
 }
 
 #[cfg(test)]

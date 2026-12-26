@@ -348,6 +348,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             (*tray).ending = msg == WM_QUERYENDSESSION || wp != 0;
             DefWindowProcW(hwnd, msg, wp, lp)
         }
+        WM_CLOSE if crate::overlay::save::defer_quit() => 0,
         WM_HOTKEY if !tray.is_null() && wp != 0 && wp == (*tray).shortcut.id as usize => {
             PostMessageW(hwnd, CAPTURE, 0, 0);
             0

@@ -170,7 +170,9 @@ impl Overlay {
                 }
             }
         }
-        let hint = if let Some(job) = &self.job {
+        let hint = if self.saving.is_some() {
+            Some("正在保存 PNG…".into())
+        } else if let Some(job) = &self.job {
             Some(
                 match job.kind {
                     Kind::Qr => "正在读取二维码 · 点击或按 Esc 取消",
