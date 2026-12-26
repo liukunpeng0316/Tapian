@@ -3,6 +3,7 @@ mod bar;
 mod input;
 mod marks;
 mod review;
+pub(crate) mod save;
 use crate::recognize::{Kind, Output};
 use bar::Action;
 use marks::Mark;
@@ -247,6 +248,7 @@ struct Overlay {
     mouse: Point,
     draft: Option<input::Draft>,
     job: Option<crate::recognize::Job>,
+    saving: Option<save::Save>,
     review: Option<Review>,
     windows: Vec<RECT>,
     marks: Vec<Mark>,
@@ -302,6 +304,7 @@ impl Overlay {
             },
             draft: None,
             job: None,
+            saving: None,
             review: None,
             windows,
             marks: Vec::new(),
@@ -801,6 +804,10 @@ unsafe fn perform(hwnd: HWND, action: Action) {
             if state.selection.empty() {
                 return;
             }
+            if action == Save {
+                save::begin(hwnd, ptr);
+                return;
+            }
             let owner = state.owner;
             let Ok(image) = state.export() else {
                 warn(hwnd, "无法生成选区图像，请重试。");
@@ -808,13 +815,6 @@ unsafe fn perform(hwnd: HWND, action: Action) {
             };
             let result = match action {
                 Pin => pin::show(owner, image).map(|_| true),
-                Save => {
-                    let result = crate::bitmap::save_dialog(hwnd, image);
-                    if IsWindow(hwnd) != 0 {
-                        SetFocus(hwnd);
-                    }
-                    result
-                }
                 Ocr | Qr | Translate => {
                     let kind = match action {
                         Ocr => Kind::Ocr,
@@ -1187,6 +1187,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
     match msg {
+        WM_KEYDOWN | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_DISPLAYCHANGE | WM_CLOSE
+            if (*ptr).saving.is_some() =>
+        {
+            0
+        }
+        WM_TIMER if wp == save::TIMER => {
+            save::poll(hwnd, ptr);
+            0
+        }
         WM_CREATE => {
             (*ptr).update_dpi(hwnd);
             0
