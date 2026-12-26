@@ -15,6 +15,8 @@ partial class PortableProbe {
     [DllImport("user32", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern IntPtr SendMessageTimeout(IntPtr h,uint msg,IntPtr w,IntPtr l,uint flags,uint ms,out IntPtr r);
     [DllImport("user32")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
     [DllImport("kernel32")] static extern int GetCurrentThreadId();
     [DllImport("user32")] static extern bool AttachThreadInput(int caller,int other,bool attach);
     [DllImport("user32")] static extern bool SetKeyboardState(byte[] keys);
@@ -59,21 +61,34 @@ partial class PortableProbe {
         FlushPaint(view);
         return view;
     }
-    static void Begin(){
+    static void Begin(string tag=null){
         long t=Now();
         if(keysOnly) Send(tray,0x312,1,0x830000);
         else Send(tray,0x8001,0,0x10400);
         overlay=Visible(capture);
         dpi=Math.Max(96,GetDpiForWindow(overlay));
-        Log(keysOnly?"hotkeyPaint":"stationOpen",t);
+        Log(tag??(keysOnly?"hotkeyPaint":"stationOpen"),t);
         if(keysOnly && cycle==0){
             using(var img=new Bitmap(width,height,PixelFormat.Format24bppRgb))
             using(var original=new Bitmap(pattern)){
                 Paint(overlay,img);
                 Color a=img.GetPixel(7,7),b=original.GetPixel(7,7);
                 Check(a.B>50 && a.B<b.B && a.R<b.R,"first masked paint");
+                a=img.GetPixel(width-10,height-10);b=original.GetPixel(width-10,height-10);
+                Check(a.B>50&&a.B<b.B&&a.R<b.R,"far edge of full-resolution print");
             }
         }
+    }
+    // A 4K overlay can exceed this isolated desktop. Position the measured
+    // edge, toolbar or picker hint on the desktop before starting each timer.
+    static void Place(bool farX,bool farY){
+        int w=GetSystemMetrics(0),h=GetSystemMetrics(1);
+        if(width<=w&&height<=h)return;
+        int x=farX?Math.Min(w-width,0):0, y=farY?Math.Min(h-height,0):0;
+        Check(keysOnly&&SetWindowPos(overlay,Zero,x,y,0,0,0x15),"position private overlay");
+        FlushPaint(overlay);
+        Box b;
+        Check(GetWindowRect(overlay,out b)&&b.left==x&&b.top==y,"overlay viewport");
     }
     static void End(int code,string name){
         long t=Now();
@@ -141,6 +156,7 @@ partial class PortableProbe {
         Choose(0);
     }
     static void Hover(){
+        Place(true,true);
         int left=right-Px(36)*19-Px(8)+Px(4)+Px(18);
         int y=bottom+Px(8)+Px(4)+Px(17);
         for(int i=0;i<19;i++){
@@ -151,12 +167,25 @@ partial class PortableProbe {
         Choose(10);
         Stroke(left+8*Px(36),y+Px(34),left+8*Px(36),y+Px(34));
         for(int i=0;i<24;i++){
+            if(i==0||i==13)Place(false,i==0);
             long t=Now();
             Mouse(0x200,130+42*i,height/2+5*(i-12));
             Log("picker",t);
         }
         Sync(overlay,0x100,27,0);
         Check(IsWindow(overlay),"picker not entered");
+    }
+    static void HandleChanges(){
+        Begin("handleOpen");
+        Stroke(60,60,right-1,bottom-1);
+        Choose(8);Stroke(60,60,right-1,bottom-1);Choose(0);
+        for(int i=0;i<20;i++){
+            int p=i%2==0?60:120;
+            long t=Now();
+            Mouse(0x200,p,p);
+            Log("mosaicHandle",t);
+        }
+        End(27,"handleClose");
     }
     static void Pattern(){
         using(var image=new Bitmap(width,height,PixelFormat.Format24bppRgb))
@@ -296,6 +325,7 @@ partial class PortableProbe {
         right=width-100;bottom=height-140;
         int count=int.Parse(args[4]);
         bool stress=args[2]=="stress"||args[2]=="burst";
+        Console.WriteLine("Desktop "+GetSystemMetrics(0)+" x "+GetSystemMetrics(1));
         Pattern();
         using(rows=new StreamWriter(args[5])){
             rows.WriteLine("width,cycle,metric,ms,privateBytes,peakCommitBytes,handles,gdi,user,dpi,pixels");
@@ -327,16 +357,21 @@ partial class PortableProbe {
                 }else if(args[2]=="paint"){
                     Stroke(60,60,right-1,bottom-1);
                     Motion("move",450,430,20);
+                    Place(true,true);
                     Motion("resize",right-1,bottom-1,20);
+                    Place(false,false);
                     StrokeBenchmark("pen",cycle<=1?1280:128);
                     Markup();
                     Motion("markedMove",450,430,20);
+                    Place(true,true);
                     Motion("markedResize",right-1,bottom-1,20);
+                    Place(false,false);
                     StrokeBenchmark("penWithMosaic",cycle<=1?1280:128);
                     Hover();
                     End(80,"markedPin");
                     Begin();
                     End(27,"cancel");
+                    HandleChanges();
                 }else{
                     Check(!keysOnly,"private clipboard required");
                     Stroke(60,60,right-1,bottom-1);

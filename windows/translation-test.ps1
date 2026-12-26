@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable,[switch]$SkipCredentialChanges)
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Executable).Path
 Push-Location (Join-Path $PSScriptRoot '..')
@@ -78,8 +78,10 @@ fn probe_flags(operation:&str)->u32 {
     if ($LASTEXITCODE) { throw 'Compile probe failed.' }
     & $probe $candidate "$folder/form.png" form screens $mock | Tee-Object -FilePath "$folder/form.log"
     if ($LASTEXITCODE) { throw 'DeepSeek dialog checks failed.' }
-    & $probe $mock "$folder/remember.png" remember screens | Tee-Object -FilePath "$folder/remember.log"
-    if ($LASTEXITCODE) { throw 'Remembering the DeepSeek key failed.' }
+    if (!$SkipCredentialChanges) {
+        & $probe $mock "$folder/remember.png" remember screens | Tee-Object -FilePath "$folder/remember.log"
+        if ($LASTEXITCODE) { throw 'Remembering the DeepSeek key failed.' }
+    }
     & $probe $candidate "$folder/basics.png" basics | Tee-Object -FilePath "$folder/basics.log"
     if ($LASTEXITCODE) { throw 'Original features failed.' }
     & $probe $mock "$folder/private.png" all | Tee-Object -FilePath "$folder/private.log"
