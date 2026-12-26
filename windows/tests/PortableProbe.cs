@@ -390,10 +390,17 @@ partial class PortableProbe {
         exe=Path.GetFullPath(args[0]);pattern=Path.GetFullPath(args[1]);
         config=Path.Combine(Path.GetDirectoryName(exe),"Tapian.hotkey");
         keysOnly=args.Length==3&&args[2]=="keys";
+#if PERF_PROBE
+        keysOnly=args[2]=="hotkey"||args[2]=="paint"||args[2]=="burst"
+            ||args[2]=="integrity"||args[2]=="outside";
+        Check(!File.Exists(config),"fresh benchmark directory required");
+        File.WriteAllText(config,"0 131");
+        File.WriteAllText(Path.ChangeExtension(config,"update"),"false 0\n");
+#endif
 #if TRANSLATION_PROBE
         keysOnly=args.Length>=4&&args[3]=="screens";
 #endif
-#if !TRANSLATION_PROBE
+#if !TRANSLATION_PROBE && !PERF_PROBE
         if(!keysOnly)Check(!File.Exists(config),"use a freshly unpacked package");
         else Check(File.ReadAllText(config).Trim()=="0 134","use probe's own test setting");
         File.WriteAllText(config,"0 134");
@@ -415,6 +422,8 @@ partial class PortableProbe {
                 TranslationTests(args[2],args.Length==5?args[4]:null);
 #elif UPDATE_PROBE
                 Updates(args[2]);
+#elif PERF_PROBE
+                Benchmark(args);
 #else
                 if(keysOnly)Keys();else Test();
 #endif
