@@ -427,10 +427,20 @@ partial class PortableProbe {
 #if TRANSLATION_PROBE
                     var view=Find(capture);if(view!=Zero)Send(view,0x10,0,0);
 #endif
-                    var alert=Find("#32770");
-                    if(alert!=Zero)Send(alert,0x10,0,0);
-                    var h=Find(host);if(h!=Zero)Send(h,0x10,0,0);
-                    app.WaitForExit(5000);
+                    // A failed save can open a modal warning after the first quit
+                    // request and discard that request to preserve the selection.
+                    var cleanup=Stopwatch.StartNew();
+                    do {
+                        var h=Find("#32770");
+                        if(h==Zero)h=Find(host);
+                        // Find checks the child PID. A window can close before we post.
+                        if(h!=Zero)PostMessage(h,0x10,Zero,Zero);
+                        if(app.WaitForExit(100))break;
+                    } while(cleanup.ElapsedMilliseconds<5000);
+                    if(!app.HasExited){
+                        status=1;
+                        Console.WriteLine("FAIL cleanup timed out for probe PID "+app.Id);
+                    }
                 }
 #if UPDATE_PROBE
                 // A failed assertion can occur just after a successful handoff.
