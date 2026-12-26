@@ -5,6 +5,9 @@ use crate::render::{font, line, rgb, text, Surface};
 // blocks share a point, so a long jump across the dirty area is never lost.
 const PEN_BLOCK: usize = 32;
 
+#[cfg(test)]
+thread_local! {static TILE_VISITS: Cell<usize> = const {Cell::new(0)};}
+
 #[derive(Clone)]
 pub(super) struct Mark {
     pub tool: Action,
@@ -103,7 +106,21 @@ impl Mark {
             Mosaic => {
                 let step = self.px(13);
                 let region = r.intersection(clip);
-                let visible = region.intersection(dirty);
+                // The mark's original clip may leave only one corner of an
+                // expanded selection's eight handles. Use logical coordinates
+                // after both clips (also works with the export viewport).
+                let mut bounds: RECT = zeroed();
+                let clipping = GetClipBox(dc, &mut bounds);
+                if clipping == 0 {
+                    RestoreDC(dc, saved);
+                    return false;
+                }
+                let visible = region.intersection(dirty).intersection(Area {
+                    left: bounds.left,
+                    top: bounds.top,
+                    right: bounds.right,
+                    bottom: bounds.bottom,
+                });
                 // Keep the grid anchored to the mark, not to the paint rectangle.
                 let start_x = region.left + (visible.left - region.left) / step * step;
                 let start_y = region.top + (visible.top - region.top) / step * step;
@@ -226,6 +243,8 @@ impl Mark {
 }
 
 fn tile_color(pixels: &[u8], width: i32, tile: Area) -> COLORREF {
+    #[cfg(test)]
+    TILE_VISITS.with(|n| n.set(n.get() + 1));
     let mut sums = [0u32; 3];
     for row in tile.top..tile.bottom {
         let start = (row * width + tile.left) as usize * 4;
@@ -237,6 +256,55 @@ fn tile_color(pixels: &[u8], width: i32, tile: Area) -> COLORREF {
     }
     let [b, g, r] = sums.map(|sum| (sum / (tile.width() * tile.height()) as u32) as u8);
     rgb(r, g, b)
+}
+
+#[test]
+fn expanded_selection_only_samples_tiles_in_the_remaining_handle_clip() {
+    unsafe {
+        let source = Surface::blank(3840, 2160).unwrap();
+        let target = Surface::blank(3840, 2160).unwrap();
+        let full = Area::new(0, 0, 3840, 2160);
+        crate::render::fill(source.dc, full.rect(), 0x00777777);
+        assert_ne!(GdiFlush(), 0);
+        let mut mark = Mark {
+            clip: Area::new(0, 0, 1800, 1000),
+            scale: 96,
+            points: vec![Point { x: 100, y: 100 }],
+            pen_bounds: vec![],
+            tool: Action::Mosaic,
+            value: String::new(),
+            color: 0,
+        };
+        mark.extend(Point { x: 1699, y: 899 });
+        TILE_VISITS.with(|n| n.set(0));
+        assert!(mark.draw(target.dc, &source, full));
+        println!("full {}", TILE_VISITS.with(Cell::get));
+        assert_eq!(TILE_VISITS.with(Cell::get), 7688);
+        let clip = CreateRectRgn(0, 0, 0, 0);
+        for (x, y) in full.handles() {
+            let handle = CreateRectRgn(x - 5, y - 5, x + 6, y + 6);
+            CombineRgn(clip, clip, handle, RGN_OR);
+            DeleteObject(handle);
+        }
+        assert_eq!(SelectClipRgn(target.dc, clip), COMPLEXREGION);
+        TILE_VISITS.with(|n| n.set(0));
+        assert!(mark.draw(target.dc, &source, full));
+        println!("eight handles {}", TILE_VISITS.with(Cell::get));
+        assert_eq!(TILE_VISITS.with(Cell::get), 0);
+        SetRectRgn(clip, 103, 104, 109, 110);
+        SelectClipRgn(target.dc, clip);
+        assert!(mark.draw(target.dc, &source, full));
+        println!("one partial tile {}", TILE_VISITS.with(Cell::get));
+        assert_eq!(TILE_VISITS.with(Cell::get), 1);
+        assert_eq!(GetPixel(target.dc, 107, 108), 0x00777777);
+        SelectClipRgn(target.dc, null_mut());
+        IntersectClipRect(target.dc, 0, 0, 6, 6);
+        TILE_VISITS.with(|n| n.set(0));
+        assert!(mark.draw(target.dc, &source, full));
+        println!("single corner {}", TILE_VISITS.with(Cell::get));
+        assert_eq!(TILE_VISITS.with(Cell::get), 0);
+        DeleteObject(clip);
+    }
 }
 
 pub(super) fn contrast(c: COLORREF) -> COLORREF {
